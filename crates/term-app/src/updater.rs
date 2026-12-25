@@ -32,11 +32,8 @@ use sha2::{Digest, Sha256};
 /// Current application version embedded at compile time (matches DMG / NSIS installer version).
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Default update source; points to the public GitHub Releases repository for Tact.
-/// Can be overridden at compile time via `TACT_UPDATE_URL=...` or edited anytime inside
-/// Tact Settings → 关于与更新 (supports `owner/repo`, `https://github.com/owner/repo`,
-/// mirror-prefixed URLs like `https://ghfast.top/https://github.com/owner/repo`, or any
-/// custom `latest.json` URL).
+/// Official update source pointing to the public GitHub Releases repository for Tact.
+/// Can be overridden at compile time via `TACT_UPDATE_URL=...` for custom builds.
 pub const DEFAULT_UPDATE_SERVER_URL: &str = match option_env!("TACT_UPDATE_URL") {
     Some(url) if !url.is_empty() => url,
     _ => "https://github.com/lighting0623/tact-terminal",

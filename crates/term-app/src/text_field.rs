@@ -54,7 +54,6 @@ pub enum Field {
     McpPort,
     AgentSocket,
     AuditQuery,
-    UpdateServerUrl,
     FleetCommand,
     GroupName,
     HostQuery,
@@ -219,9 +218,6 @@ impl WorkspaceView {
                 SettingsCategory::Mcp if self.mcp_port_focused => Some(Field::McpPort),
                 SettingsCategory::Keys if self.ssh_agent_socket_focused => Some(Field::AgentSocket),
                 SettingsCategory::Audit if self.audit_search_focused => Some(Field::AuditQuery),
-                SettingsCategory::Updates if self.update_url_focused => {
-                    Some(Field::UpdateServerUrl)
-                }
                 _ => None,
             },
             WorkspacePage::SpacesOverview | WorkspacePage::Welcome => None,
@@ -297,7 +293,6 @@ impl WorkspaceView {
             Field::McpPort => Some(&mut self.mcp_port_draft),
             Field::AgentSocket => Some(&mut self.ssh_agent_socket_draft),
             Field::AuditQuery => Some(&mut self.audit_search),
-            Field::UpdateServerUrl => Some(&mut self.update_url_draft),
             Field::FleetCommand => Some(&mut self.fleet.command),
             Field::GroupName => Some(&mut self.ssh_manager.new_group_name),
             Field::HostQuery => Some(&mut self.ssh_manager.search),

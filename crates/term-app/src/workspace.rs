@@ -361,8 +361,6 @@ pub struct WorkspaceView {
     pub audit_search_focused: bool,
     pub audit_entries: Vec<term_core::AuditEntry>,
     pub update_state: UpdateUiState,
-    pub update_url_draft: String,
-    pub update_url_focused: bool,
     pub connecting: Option<ConnectingState>,
     pub connecting_seq: u64,
     /// Last synced monitor signature to avoid cloning metrics/entities on unrelated frames.
@@ -561,7 +559,6 @@ impl WorkspaceView {
         let vim_default = settings.vim_mode;
         let ssh_auto_warpify = settings.ssh_auto_warpify;
         let ssh_agent_socket_draft = settings.ssh_agent_socket.clone();
-        let update_url_draft = settings.update_server_url.clone();
         let mcp_port_draft = settings.mcp.port.to_string();
         let mcp_config = Arc::new(RwLock::new(settings.mcp.clone()));
         let snippet_store = Arc::clone(&shared.snippet_store);
@@ -687,8 +684,6 @@ impl WorkspaceView {
             audit_search_focused: false,
             audit_entries: Vec::new(),
             update_state: UpdateUiState::default(),
-            update_url_draft,
-            update_url_focused: false,
             connecting: None,
             connecting_seq: 0,
             monitor_sync_sig: None,
@@ -902,12 +897,12 @@ impl WorkspaceView {
         }
         // Silently check for updates 3 seconds after normal launch so startup stays instant.
         if view.settings.update_auto_check && view.shared.dev_open_page.is_none() {
-            let server_url = crate::updater::normalize_server_url(&view.settings.update_server_url);
+            let server_url = crate::updater::DEFAULT_UPDATE_SERVER_URL;
             let tx = view.ui_tx.clone();
             view.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let res = tokio::task::spawn_blocking(move || {
-                    crate::updater::check_for_update(&server_url).map_err(|e| format!("{e:#}"))
+                    crate::updater::check_for_update(server_url).map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -4579,23 +4574,6 @@ impl WorkspaceView {
                     match key.as_str() {
                         "escape" | "enter" => {
                             self.audit_search_focused = false;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                if field == Some(Field::UpdateServerUrl) {
-                    match key.as_str() {
-                        "enter" => {
-                            let url = self.update_url_draft.clone();
-                            cx.stop_propagation();
-                            self.save_update_server_url(url, cx);
-                        }
-                        "escape" => {
-                            self.update_url_draft = self.settings.update_server_url.clone();
-                            self.update_url_focused = false;
                             cx.stop_propagation();
                             cx.notify();
                         }

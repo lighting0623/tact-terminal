@@ -344,8 +344,6 @@ pub struct AppSettings {
     pub background: BackgroundSettings,
     /// Automatically check for Tact updates silently shortly after startup.
     pub update_auto_check: bool,
-    /// Update source URL (defaults to GitHub Releases repository `https://github.com/lighting0623/tact-terminal`).
-    pub update_server_url: String,
     /// Optional version string the user chose to skip from automatic startup notifications.
     pub skipped_update_version: Option<String>,
     pub mcp: McpConfig,
@@ -403,7 +401,6 @@ impl Default for AppSettings {
             default_shell: String::new(),
             background: BackgroundSettings::default(),
             update_auto_check: true,
-            update_server_url: crate::updater::DEFAULT_UPDATE_SERVER_URL.to_string(),
             skipped_update_version: None,
             mcp: McpConfig::default(),
             shortcuts: ShortcutMap::default(),
@@ -453,9 +450,6 @@ impl AppSettings {
         }
         self.light_theme = normalize_legacy_theme_id(&self.light_theme, true);
         self.dark_theme = normalize_legacy_theme_id(&self.dark_theme, false);
-        if self.update_server_url.trim().is_empty() {
-            self.update_server_url = crate::updater::DEFAULT_UPDATE_SERVER_URL.to_string();
-        }
         self.background.sanitize();
     }
 
@@ -766,5 +760,13 @@ mod tests {
             list.iter()
                 .any(|f| f.label == "Cascadia Code / CaskaydiaCove NF")
         );
+    }
+
+    #[test]
+    fn legacy_update_server_url_field_is_ignored_cleanly() {
+        let raw = r#"{"update_auto_check": false, "update_server_url": "https://legacy.example/releases"}"#;
+        let mut parsed: AppSettings = serde_json::from_str(raw).expect("legacy settings");
+        parsed.sanitize();
+        assert!(!parsed.update_auto_check);
     }
 }

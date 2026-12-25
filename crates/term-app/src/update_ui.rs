@@ -5,12 +5,11 @@ use term_ssh::format_human_size;
 
 use crate::icons::{Icons, icon};
 use crate::modals::{ActiveModal, SettingsCategory};
-use crate::text_field::Field;
 use crate::ui;
 use crate::updater::{
     APP_VERSION, AvailableUpdate, DEFAULT_UPDATE_SERVER_URL, InstallAction, UpdateCheckOutcome,
     check_for_update, current_platform_label, download_and_verify_update,
-    install_downloaded_update, normalize_server_url, releases_web_url, resolve_manifest_url,
+    install_downloaded_update, releases_web_url,
 };
 use crate::workspace::{UiEvent, WorkspaceView};
 
@@ -56,7 +55,7 @@ impl WorkspaceView {
             }
             return;
         }
-        let server_url = normalize_server_url(&self.settings.update_server_url);
+        let server_url = DEFAULT_UPDATE_SERVER_URL;
         self.update_state.checking = true;
         if manual {
             self.update_state.error = None;
@@ -64,7 +63,7 @@ impl WorkspaceView {
         }
         let ui_tx = self.ui_tx.clone();
         self.rt.spawn_blocking(move || {
-            let result = check_for_update(&server_url).map_err(|e| format!("{e:#}"));
+            let result = check_for_update(server_url).map_err(|e| format!("{e:#}"));
             let _ = ui_tx.send(UiEvent::UpdateCheckFinished { manual, result });
         });
         cx.notify();
@@ -210,25 +209,10 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn save_update_server_url(&mut self, raw: String, cx: &mut Context<Self>) {
-        let cleaned = normalize_server_url(&raw);
-        self.update_url_draft = cleaned.clone();
-        self.update_url_focused = false;
-        self.update_settings(
-            |s| {
-                s.update_server_url = cleaned.clone();
-                s.skipped_update_version = None;
-            },
-            cx,
-        );
-        self.show_toast(format!("更新源已保存：{cleaned}"), cx);
-    }
-
     /// Settings → 关于与更新
     pub fn render_updates_settings(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = self.theme;
         let st = &self.update_state;
-        let manifest_preview = resolve_manifest_url(&self.settings.update_server_url);
 
         let (status_text, status_fg, status_bg) = if st.installing {
             (
@@ -478,7 +462,7 @@ impl WorkspaceView {
             .children(available_card)
             .child(
                 ui::card(theme)
-                    .child(ui::card_title(theme, "GitHub Releases 更新源"))
+                    .child(ui::card_title(theme, "更新设置"))
                     .child(
                         div()
                             .flex()
@@ -520,86 +504,43 @@ impl WorkspaceView {
                                         }),
                                     )),
                             )
+                            .child(div().h(px(1.0)).w_full().bg(theme.border_subtle))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(ui::caption(
-                                        theme,
-                                        "更新源仓库（支持 GitHub 仓库地址、owner/repo 或下载加速代理前缀）",
-                                    ))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
                                     .child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .gap_2()
+                                            .flex_col()
+                                            .gap(px(2.0))
                                             .child(
-                                                ui::input_box(theme, self.update_url_focused)
-                                                    .id("update-server-url-box")
-                                                    .flex_1()
-                                                    .font_family(self.settings.font_family.clone())
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.leave_side_inputs(cx);
-                                                            this.mcp_port_focused = false;
-                                                            this.ssh_agent_socket_focused = false;
-                                                            this.audit_search_focused = false;
-                                                            this.update_url_focused = true;
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(self.render_field(
-                                                        Field::UpdateServerUrl,
-                                                        &self.update_url_draft,
-                                                        DEFAULT_UPDATE_SERVER_URL,
-                                                        13.0,
-                                                        cx,
-                                                    )),
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child("官方发行渠道 · GitHub Releases"),
                                             )
-                                            .child(ui::primary_btn(
-                                                theme,
-                                                "save-update-url-btn",
-                                                "保存地址",
-                                                cx.listener(|this, _, _, cx| {
-                                                    let url = this.update_url_draft.clone();
-                                                    this.save_update_server_url(url, cx);
-                                                }),
-                                            ))
-                                            .child(ui::secondary_btn(
-                                                theme,
-                                                "reset-update-url-btn",
-                                                "恢复默认",
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.save_update_server_url(
-                                                        DEFAULT_UPDATE_SERVER_URL.to_string(),
-                                                        cx,
-                                                    );
-                                                }),
-                                            ))
-                                            .when_some(
-                                                releases_web_url(&self.settings.update_server_url),
-                                                |row, page_url| {
-                                                    row.child(ui::secondary_btn(
-                                                        theme,
-                                                        "open-github-releases-btn",
-                                                        "打开发布页 ↗",
-                                                        cx.listener(move |_this, _, _, cx| {
-                                                            cx.open_url(&page_url);
-                                                        }),
-                                                    ))
-                                                },
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child("由 lighting0623/tact-terminal 官方发布页分发，下载前自动完成 SHA-256 校验"),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .font_family(self.settings.font_family.clone())
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child(format!("当前清单地址：{manifest_preview}")),
+                                    .when_some(
+                                        releases_web_url(DEFAULT_UPDATE_SERVER_URL),
+                                        |row, page_url| {
+                                            row.child(ui::secondary_btn(
+                                                theme,
+                                                "open-github-releases-btn",
+                                                "查看发布页 ↗",
+                                                cx.listener(move |_this, _, _, cx| {
+                                                    cx.open_url(&page_url);
+                                                }),
+                                            ))
+                                        },
                                     ),
                             ),
                     ),
@@ -732,7 +673,7 @@ impl WorkspaceView {
                     .child(ui::row_action(
                         theme,
                         "update-dialog-settings",
-                        "更新源设置",
+                        "更新设置",
                         cx.listener(|this, _, _, cx| {
                             this.modal = ActiveModal::None;
                             this.open_settings_tab(Some(SettingsCategory::Updates), cx);
