@@ -22,7 +22,7 @@ pub use block::{Block, BlockId, BlockStatus, CommandSummary, export_blocks_markd
 pub use cell::{Cell, CellFlags, CellStyle, StyledRun, TermColor, TermLine};
 pub use config_file::{
     Parsed, load_config, remember_config, restore_config_if_copy_fits, save_config,
-    take_config_notices,
+    save_config_async, take_config_notices,
 };
 pub use engine::{TerminalEngine, TerminalEvent, ViewportMode};
 pub use grid::TerminalGrid;

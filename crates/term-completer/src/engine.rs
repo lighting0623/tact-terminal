@@ -546,6 +546,7 @@ impl CompletionEngine {
 
         CompletionResult {
             guess: fit == Fit::Scattered
+                || (ctx.is_command_position && !is_path && fit >= Fit::Inside)
                 || (ctx.is_command_position && ctx.current_token.is_empty()),
             last_word: ctx.command.as_deref().is_some_and(|name| {
                 let takes =
@@ -854,12 +855,18 @@ fn behind_home(path: &str, dialect: Dialect) -> Option<&str> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Fit {
     Start,
+    /// Matches at the start of a delimiter-separated word (e.g. `comp` in `docker-compose`),
+    /// distinct from a mid-word substring like `his` in `run-this-one`.
+    WordStart,
     Inside,
     Scattered,
 }
 
-/// Case-insensitive `starts_with` / `contains` for a `needle` that is already lower case.
+/// Case-insensitive prefix / word-boundary / substring check for a `needle` that is already lower case.
 fn fit_of(label: &str, needle: &str) -> Option<Fit> {
+    if needle.is_empty() {
+        return Some(Fit::Start);
+    }
     let lowered;
     let hay = if label
         .bytes()
@@ -870,10 +877,22 @@ fn fit_of(label: &str, needle: &str) -> Option<Fit> {
     } else {
         label
     };
-    match hay.find(needle)? {
-        0 => Some(Fit::Start),
-        _ => Some(Fit::Inside),
+    let mut best: Option<Fit> = None;
+    let mut offset = 0;
+    while let Some(rel) = hay[offset..].find(needle) {
+        let idx = offset + rel;
+        if idx == 0 {
+            return Some(Fit::Start);
+        }
+        let prev = hay.as_bytes()[idx - 1];
+        if matches!(prev, b'-' | b'_' | b'/' | b'.' | b':' | b' ') {
+            best = Some(Fit::WordStart);
+        } else if best.is_none() {
+            best = Some(Fit::Inside);
+        }
+        offset = idx + needle.len().max(1);
     }
+    best
 }
 
 /// The part of `word` that a candidate of this kind is compared with: the last part for paths,

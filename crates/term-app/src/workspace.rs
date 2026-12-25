@@ -81,6 +81,16 @@ use crate::{
     apply_app_menus, open_workspace_window,
 };
 
+/// In-flight SSH / RDP connection tracked for top-center animated progress card & instant cancellation.
+pub struct ConnectingState {
+    pub id: u64,
+    pub host_name: String,
+    pub endpoint: String,
+    pub detail: String,
+    pub started_at: Instant,
+    pub cancel_handle: Option<tokio::task::AbortHandle>,
+}
+
 /// Events delivered from background Tokio tasks into the GPUI UI event loop.
 pub enum UiEvent {
     SessionNotice {
@@ -88,17 +98,20 @@ pub enum UiEvent {
         notice: SessionNotice,
     },
     SshConnected {
+        connect_id: u64,
         profile: SshHostProfile,
         space_id: Uuid,
         session: Arc<TerminalSession>,
     },
     SplitPaneConnected {
+        connect_id: u64,
         tab_id: Uuid,
         layout: SplitLayout,
         profile: SshHostProfile,
         session: Arc<TerminalSession>,
     },
     SshConnectFailed {
+        connect_id: u64,
         profile: SshHostProfile,
         error: anyhow::Error,
     },
@@ -155,15 +168,18 @@ pub enum UiEvent {
         page: Box<StartPage>,
     },
     RdpConnected {
+        connect_id: u64,
         session: ActiveRdpSession,
     },
     RdpConnectFailed {
+        connect_id: u64,
         profile: SshHostProfile,
         error: anyhow::Error,
     },
     CompletionsReady {
         tab_id: Uuid,
         request: u64,
+        autosuggestion: Option<String>,
         result: term_completer::CompletionResult,
     },
     McpCommand(McpUiCommand),
@@ -347,7 +363,10 @@ pub struct WorkspaceView {
     pub update_state: UpdateUiState,
     pub update_url_draft: String,
     pub update_url_focused: bool,
-    pub connecting_label: Option<String>,
+    pub connecting: Option<ConnectingState>,
+    pub connecting_seq: u64,
+    /// Last synced monitor signature to avoid cloning metrics/entities on unrelated frames.
+    pub monitor_sync_sig: Option<(Uuid, u64, bool, u8, bool, bool, u32)>,
     pub modal: ActiveModal,
     pub pending_mcp_approvals: VecDeque<(McpApprovalRequest, oneshot::Sender<bool>)>,
     pub login_dialogs: VecDeque<LoginDialog>,
@@ -670,7 +689,9 @@ impl WorkspaceView {
             update_state: UpdateUiState::default(),
             update_url_draft,
             update_url_focused: false,
-            connecting_label: None,
+            connecting: None,
+            connecting_seq: 0,
+            monitor_sync_sig: None,
             modal: ActiveModal::None,
             pending_mcp_approvals: VecDeque::new(),
             login_dialogs: VecDeque::new(),
@@ -1234,11 +1255,18 @@ impl WorkspaceView {
             return;
         }
 
-        self.connecting_label = Some(format!("正在连接 {}…", profile.name));
+        let endpoint = format!("{}@{}:{}", profile.user, profile.host, profile.port);
+        let detail = if profile.proxy_jump.is_some() {
+            "正在经由跳板机建立 SSH 连接…".to_string()
+        } else {
+            "正在建立 SSH 连接…".to_string()
+        };
+        let connect_id = self.begin_connecting(profile.name.clone(), endpoint, detail, cx);
         self.modal = ActiveModal::None;
         cx.notify();
 
         let store_arc = Arc::clone(&self.host_store);
+        let store_snapshot = store_arc.read().clone();
         let ui_tx = self.ui_tx.clone();
         let rt_handle = self.rt.clone();
         let profile_clone = profile.clone();
@@ -1247,7 +1275,7 @@ impl WorkspaceView {
         let forward_agent = profile.forward_agent || self.settings.ssh_forward_agent_default;
         let asker = self.login_asker();
 
-        self.rt.spawn(async move {
+        let task = self.rt.spawn(async move {
             let opts = SshConnectOptions {
                 profile: profile_clone.clone(),
                 password: runtime_password,
@@ -1262,7 +1290,6 @@ impl WorkspaceView {
                 start_in: None,
             };
             let store_for_hosts = Arc::clone(&store_arc);
-            let store_snapshot = SshHostStore::load_default();
             let result = TerminalSession::connect_ssh(
                 opts,
                 &store_snapshot,
@@ -1274,6 +1301,7 @@ impl WorkspaceView {
             match result {
                 Ok(session) => {
                     let _ = ui_tx.send(UiEvent::SshConnected {
+                        connect_id,
                         profile: profile_clone,
                         space_id,
                         session,
@@ -1281,12 +1309,71 @@ impl WorkspaceView {
                 }
                 Err(error) => {
                     let _ = ui_tx.send(UiEvent::SshConnectFailed {
+                        connect_id,
                         profile: profile_clone,
                         error,
                     });
                 }
             }
         });
+        self.attach_connecting_abort(connect_id, task.abort_handle());
+    }
+
+    pub(crate) fn begin_connecting(
+        &mut self,
+        host_name: String,
+        endpoint: String,
+        detail: String,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        if let Some(prev) = self.connecting.take()
+            && let Some(abort) = prev.cancel_handle
+        {
+            abort.abort();
+        }
+        self.connecting_seq = self.connecting_seq.wrapping_add(1);
+        let id = self.connecting_seq;
+        self.connecting = Some(ConnectingState {
+            id,
+            host_name,
+            endpoint,
+            detail,
+            started_at: Instant::now(),
+            cancel_handle: None,
+        });
+        cx.notify();
+        id
+    }
+
+    pub(crate) fn attach_connecting_abort(&mut self, id: u64, abort: tokio::task::AbortHandle) {
+        if let Some(st) = &mut self.connecting
+            && st.id == id
+        {
+            st.cancel_handle = Some(abort);
+        }
+    }
+
+    pub(crate) fn finish_connecting(&mut self, id: Option<u64>) {
+        let should_clear = match (&self.connecting, id) {
+            (Some(_), None) => true,
+            (Some(st), Some(target)) => st.id == target,
+            (None, _) => false,
+        };
+        if should_clear {
+            self.connecting = None;
+        }
+    }
+
+    pub(crate) fn cancel_connecting(&mut self, cx: &mut Context<Self>) {
+        if let Some(st) = self.connecting.take() {
+            if let Some(abort) = st.cancel_handle {
+                abort.abort();
+            }
+            self.start_window = None;
+            self.upload_wanted = None;
+            self.show_toast(format!("已取消连接 {}", st.host_name), cx);
+            cx.notify();
+        }
     }
 
     /// Store (when requested) and use the typed password; shared by `Enter` and the 连接 button.
@@ -3129,10 +3216,22 @@ impl WorkspaceView {
                 }
 
                 if let Some((cmd, cwd, host, code, duration_ms)) = record_history {
-                    let _ = self.history.record(&cmd, &cwd, &host, code);
-                    let recent = self.history.recent_commands(Some(&host), 200);
-                    if let Some(tab) = self.pane_by_session_id_mut(tab_id) {
-                        tab.history_items = recent;
+                    let trimmed = cmd.trim().to_string();
+                    if !trimmed.is_empty() && !cmd.starts_with(' ') {
+                        if let Some(tab) = self.pane_by_session_id_mut(tab_id) {
+                            tab.history_items.retain(|h| h != &trimmed);
+                            tab.history_items.insert(0, trimmed);
+                            if tab.history_items.len() > 200 {
+                                tab.history_items.truncate(200);
+                            }
+                        }
+                        let hist = Arc::clone(&self.history);
+                        let cmd_bg = cmd.clone();
+                        let cwd_bg = cwd.clone();
+                        let host_bg = host.clone();
+                        self.rt.spawn_blocking(move || {
+                            let _ = hist.record(&cmd_bg, &cwd_bg, &host_bg, code);
+                        });
                     }
                     let threshold_ms = self.settings.notify_long_command_secs.saturating_mul(1000);
                     if threshold_ms > 0 && duration_ms >= threshold_ms && !self.window_is_active {
@@ -3164,11 +3263,12 @@ impl WorkspaceView {
                 }
             }
             UiEvent::SshConnected {
+                connect_id,
                 profile,
                 space_id,
                 session,
             } => {
-                self.connecting_label = None;
+                self.finish_connecting(Some(connect_id));
                 let is_wanted = self.files_wanted_for.as_ref() == Some(&profile.id);
                 if is_wanted {
                     self.files_wanted_for = None;
@@ -3194,18 +3294,23 @@ impl WorkspaceView {
                 self.start_page_for.get().is_some() || self.panel_layout().sftp
             }
             UiEvent::SplitPaneConnected {
+                connect_id,
                 tab_id,
                 layout,
                 profile,
                 session,
             } => {
-                self.connecting_label = None;
+                self.finish_connecting(Some(connect_id));
                 let is_prod = self.host_store.read().is_host_production(&profile);
                 self.attach_pane_to_tab(tab_id, layout, session, Some(profile), is_prod, cx);
                 true
             }
-            UiEvent::SshConnectFailed { profile, error } => {
-                self.login_failed(profile, &error);
+            UiEvent::SshConnectFailed {
+                connect_id,
+                profile,
+                error,
+            } => {
+                self.login_failed(Some(connect_id), profile, &error, cx);
                 true
             }
             UiEvent::LoginAsked(question) => {
@@ -3469,6 +3574,7 @@ impl WorkspaceView {
                     });
                 }
                 pane.remote_metrics = Some(metrics);
+                pane.metrics_rev = pane.metrics_rev.wrapping_add(1);
                 let data = Self::monitor_data_of(pane);
                 if is_first {
                     cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -3495,8 +3601,11 @@ impl WorkspaceView {
                 pane.prompt_context = context;
                 is_news && self.page == WorkspacePage::Terminal && is_visible
             }
-            UiEvent::RdpConnected { session } => {
-                self.connecting_label = None;
+            UiEvent::RdpConnected {
+                connect_id,
+                session,
+            } => {
+                self.finish_connecting(Some(connect_id));
                 self.note_visit(&session.profile, "");
                 let msg = if let Some(ref b) = session.via_bastion {
                     format!(
@@ -3512,21 +3621,29 @@ impl WorkspaceView {
                 }
                 true
             }
-            UiEvent::RdpConnectFailed { profile, error } => {
-                self.connecting_label = None;
+            UiEvent::RdpConnectFailed {
+                connect_id,
+                profile,
+                error,
+            } => {
+                self.finish_connecting(Some(connect_id));
                 if error.downcast_ref() != Some(&LoginError::Cancelled) {
-                    self.show_connect_error(&profile, &error);
+                    self.show_connect_error(&profile, &error, cx);
                 }
                 true
             }
             UiEvent::CompletionsReady {
                 tab_id,
                 request,
+                autosuggestion,
                 result,
             } => {
-                let then = self
-                    .pane_by_session_id_mut(tab_id)
-                    .and_then(|t| t.completion.receive(request, result, &mut t.editor));
+                let then = self.pane_by_session_id_mut(tab_id).and_then(|t| {
+                    if autosuggestion.is_some() {
+                        t.editor.autosuggestion = autosuggestion;
+                    }
+                    t.completion.receive(request, result, &mut t.editor)
+                });
                 if then == Some(Then::Refresh) {
                     self.refresh_completions_of(tab_id, cx);
                 }
@@ -3877,23 +3994,57 @@ impl WorkspaceView {
         let cwd = tab.session.cwd();
         let host_key = tab.session.host_key();
 
-        // The suggestion from the history is there at once, the candidates follow.
-        tab.editor.autosuggestion = suggest
-            .then(|| history.autosuggest(&input, &cwd, &host_key))
-            .flatten();
+        // Keep existing inline ghost-text instantaneously when still valid (0ms latency, zero
+        // main-thread SQLite lock contention!); fresh SQLite autosuggestions compute off-thread.
+        if !suggest {
+            tab.editor.autosuggestion = None;
+        } else if let Some(prev) = &tab.editor.autosuggestion
+            && !(prev.starts_with(&input) && prev.len() > input.len())
+        {
+            tab.editor.autosuggestion = None;
+        }
+        let is_wanted = tab.completion.is_wanted();
         let request = tab.completion.ask(&tab.editor);
+        let latest_req = Arc::clone(&tab.completion_latest_req);
+        latest_req.store(request, std::sync::atomic::Ordering::Relaxed);
         let env = tab.completion.look_up_in(tab.session.completion_env());
 
         self.rt.spawn(async move {
+            // Brief 25ms typing debounce coalesces rapid bursts without adding lag to `Tab`.
+            if !is_wanted {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if latest_req.load(std::sync::atomic::Ordering::Relaxed) != request {
+                    return;
+                }
+            }
+            let autosuggestion = if suggest && !input.is_empty() {
+                let h = Arc::clone(&history);
+                let inp = input.clone();
+                let c = cwd.clone();
+                let hk = host_key.clone();
+                tokio::task::spawn_blocking(move || h.autosuggest(&inp, &c, &hk))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if latest_req.load(std::sync::atomic::Ordering::Relaxed) != request {
+                return;
+            }
             let mut result = completer
                 .complete_with_history(&input, cursor, &cwd, &host_key, Some(&history), &env)
                 .await;
+            if latest_req.load(std::sync::atomic::Ordering::Relaxed) != request {
+                return;
+            }
             if !suggest {
                 result.inline_preview = None;
             }
             let _ = ui_tx.send(UiEvent::CompletionsReady {
                 tab_id,
                 request,
+                autosuggestion,
                 result,
             });
         });
@@ -6126,23 +6277,7 @@ impl Render for WorkspaceView {
                 |el| el.child(self.render_spaces_popover(cx)),
             )
             .children(self.render_context_menu(cx))
-            .when_some(self.connecting_label.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(px(16.0))
-                        .right(px(16.0))
-                        .px_4()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(theme.popup_bg)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .text_xs()
-                        .text_color(theme.accent_blue)
-                        .child(msg),
-                )
-            })
+            .children(self.render_connecting_card(window, cx))
             .when(!matches!(self.modal, ActiveModal::None), |el| {
                 el.child(self.render_active_modal(cx))
             })

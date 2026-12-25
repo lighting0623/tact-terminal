@@ -1,11 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     App, BorderStyle, Bounds, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Font,
     FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId,
-    Pixels, Point, SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun,
+    Pixels, Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun,
     UnderlineStyle, Window, fill, outline, point, px, rgb, rgba, size,
 };
 use term_core::{CellFlags, TermColor, TermLine};
@@ -102,6 +103,105 @@ struct Stretch {
     runs: Vec<TextRun>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CachedRunKey {
+    len: usize,
+    family: SharedString,
+    weight_bits: u32,
+    italic: bool,
+    color_bits: [u32; 4],
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapedLineKey {
+    text: SharedString,
+    font_size_bits: u32,
+    room_bits: Option<u32>,
+    scale_bits: u32,
+    runs: Vec<CachedRunKey>,
+}
+
+/// Two-generation bounded CoreText/DirectWrite `ShapedLine` cache.
+/// Eliminates redundant per-frame text shaping across unchanged terminal rows while keeping
+/// memory strictly bounded (~2048 active rows max) and avoiding cold-cache thrashing on eviction.
+struct ShapeLineCache {
+    current: HashMap<ShapedLineKey, Rc<ShapedLine>>,
+    previous: HashMap<ShapedLineKey, Rc<ShapedLine>>,
+}
+
+impl ShapeLineCache {
+    const MAX_GEN_ENTRIES: usize = 1024;
+
+    fn new() -> Self {
+        Self {
+            current: HashMap::with_capacity(256),
+            previous: HashMap::new(),
+        }
+    }
+
+    fn get_or_shape(
+        &mut self,
+        text: &SharedString,
+        font_size: Pixels,
+        runs: &[TextRun],
+        room: Option<Pixels>,
+        window: &Window,
+    ) -> Rc<ShapedLine> {
+        let key = ShapedLineKey {
+            text: text.clone(),
+            font_size_bits: f32::from(font_size).to_bits(),
+            room_bits: room.map(|r| f32::from(r).to_bits()),
+            scale_bits: window.scale_factor().to_bits(),
+            runs: runs
+                .iter()
+                .map(|r| CachedRunKey {
+                    len: r.len,
+                    family: r.font.family.clone(),
+                    weight_bits: r.font.weight.0.to_bits(),
+                    italic: r.font.style == FontStyle::Italic,
+                    color_bits: [
+                        r.color.h.to_bits(),
+                        r.color.s.to_bits(),
+                        r.color.l.to_bits(),
+                        r.color.a.to_bits(),
+                    ],
+                })
+                .collect(),
+        };
+        if let Some(hit) = self.current.get(&key) {
+            return Rc::clone(hit);
+        }
+        if let Some(hit) = self.previous.remove(&key) {
+            let promoted = Rc::clone(&hit);
+            if self.current.len() >= Self::MAX_GEN_ENTRIES {
+                self.previous = std::mem::replace(
+                    &mut self.current,
+                    HashMap::with_capacity(Self::MAX_GEN_ENTRIES / 2),
+                );
+            }
+            self.current.insert(key, hit);
+            return promoted;
+        }
+        let shaped = Rc::new(
+            window
+                .text_system()
+                .shape_line(text.clone(), font_size, runs, room),
+        );
+        if self.current.len() >= Self::MAX_GEN_ENTRIES {
+            self.previous = std::mem::replace(
+                &mut self.current,
+                HashMap::with_capacity(Self::MAX_GEN_ENTRIES / 2),
+            );
+        }
+        self.current.insert(key, Rc::clone(&shaped));
+        shaped
+    }
+}
+
+thread_local! {
+    static SHAPE_LINE_CACHE: RefCell<ShapeLineCache> = RefCell::new(ShapeLineCache::new());
+}
+
 impl Stretch {
     fn new(col: usize, fit: Fit) -> Self {
         Self {
@@ -133,11 +233,9 @@ impl Stretch {
             Fit::Narrow | Fit::Alone { .. } => Some(cell.width),
             Fit::Wide => Some(cell.width * 2.0),
         };
-        let shape = |size, window: &Window| {
-            let text = text.clone();
-            window
-                .text_system()
-                .shape_line(text, size, &self.runs, room)
+        let shape = |size, window: &Window| -> Rc<ShapedLine> {
+            SHAPE_LINE_CACHE
+                .with(|cache| cache.borrow_mut().get_or_shape(&text, size, &self.runs, room, window))
         };
         let mut shaped = shape(font_size, window);
         let mut origin = point(line.x + cell.width * self.col as f32, line.y);

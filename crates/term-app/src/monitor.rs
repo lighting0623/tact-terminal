@@ -334,18 +334,67 @@ impl WorkspaceView {
     }
 
     /// Hand the views of the monitor what they need for the next frame.
+    /// Skips cloning `RemoteMetrics` & mutating child entities when nothing monitor-related changed.
     pub(crate) fn sync_monitor(&mut self, cx: &mut Context<Self>) {
         if !self.has_host_in_front() {
             self.monitor_open = false;
+            self.monitor_sync_sig = None;
             return;
         }
-        let Some(data) = self.active_tab().map(|tab| Self::monitor_data_of(tab)) else {
+        let Some((tab_id, metrics_rev)) = self.active_tab().map(|tab| (tab.id, tab.metrics_rev))
+        else {
             return;
         };
         let theme = self.theme;
-        let font = gpui::SharedString::from(self.settings.font_family.clone());
         let place = self.picture_place();
         let is_dragged = self.picture_drag.is_some_and(|drag| drag.is_moving);
+        let is_docked = self.panel_layout().monitor;
+        let in_sidebar = !is_docked && place == Some(MonitorPlace::Sidebar);
+        let width = match (is_docked, in_sidebar) {
+            (true, _) => MONITOR_PANEL_W,
+            (_, true) => self.left_panel_w() - 2.0 * SIDEBAR_PADDING,
+            _ => DETAILS_W,
+        };
+        let place_code: u8 = match place {
+            None => 0,
+            Some(MonitorPlace::Sidebar) => 1,
+            Some(MonitorPlace::TopRight) => 2,
+            Some(MonitorPlace::BottomRight) => 3,
+            Some(MonitorPlace::Top) => 4,
+            Some(MonitorPlace::TabBar) => 5,
+        };
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.settings.font_family.hash(&mut h);
+        self.settings.monitor_figures.len().hash(&mut h);
+        for f in &self.settings.monitor_figures {
+            std::mem::discriminant(f).hash(&mut h);
+        }
+        for s in &self.settings.monitor_order {
+            std::mem::discriminant(s).hash(&mut h);
+        }
+        theme.app_bg_solid.h.to_bits().hash(&mut h);
+        theme.app_bg_solid.l.to_bits().hash(&mut h);
+        theme.accent_warp.h.to_bits().hash(&mut h);
+        let style_hash = h.finish() ^ (metrics_rev.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let sig = (
+            tab_id,
+            style_hash,
+            theme.is_light,
+            place_code,
+            self.monitor_open,
+            is_dragged || is_docked,
+            width.to_bits(),
+        );
+        if self.monitor_sync_sig == Some(sig) {
+            return;
+        }
+        self.monitor_sync_sig = Some(sig);
+
+        let Some(data) = self.active_tab().map(|tab| Self::monitor_data_of(tab)) else {
+            return;
+        };
+        let font = gpui::SharedString::from(self.settings.font_family.clone());
         let figures = self.settings.monitor_figures.clone();
         let shape = match place {
             Some(MonitorPlace::Top) => PictureShape::Strip,
@@ -364,13 +413,6 @@ impl WorkspaceView {
             view.shape = shape;
             view.is_dragged = is_dragged;
         });
-        let is_docked = self.panel_layout().monitor;
-        let in_sidebar = !is_docked && place == Some(MonitorPlace::Sidebar);
-        let width = match (is_docked, in_sidebar) {
-            (true, _) => MONITOR_PANEL_W,
-            (_, true) => self.left_panel_w() - 2.0 * SIDEBAR_PADDING,
-            _ => DETAILS_W,
-        };
         let order = self.settings.monitor_order.clone();
         self.monitor_view.update(cx, |view, _| {
             view.theme = theme;

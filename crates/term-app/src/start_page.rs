@@ -444,7 +444,12 @@ impl WorkspaceView {
 
     pub(crate) fn note_visit(&self, host: &SshHostProfile, cwd: &str) {
         if self.is_saved_host(host) {
-            let _ = self.history.note_visit(&host.id, cwd);
+            let hist = Arc::clone(&self.history);
+            let host_id = host.id.clone();
+            let cwd = cwd.to_string();
+            self.rt.spawn_blocking(move || {
+                let _ = hist.note_visit(&host_id, &cwd);
+            });
         }
     }
 

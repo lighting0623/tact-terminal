@@ -433,7 +433,6 @@ impl WorkspaceView {
                             this.open_ssh_manager_page(None, cx);
                         }),
                     ))
-                    .child(self.render_tunnels_btn(cx))
                     .children(self.render_host_btns(cx))
                     .child(self.render_more_btn(cx))
                     .child(self.render_settings_btn(cx))

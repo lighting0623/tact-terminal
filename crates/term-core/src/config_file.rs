@@ -7,8 +7,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use chrono::Local;
@@ -106,6 +106,36 @@ fn replace_damaged<T>(path: &Path, what: &str, copy: Option<(T, String)>) -> Opt
         .unwrap_or_else(|e| e.into_inner())
         .push(notice);
     copy.map(|(value, _)| value)
+}
+
+/// Stores `text` at `path` on a dedicated serialized background writer thread so UI interactions
+/// (toggles, theme switches, window bounds, space changes) never stall on APFS/NTFS `fsync`.
+/// Consecutive writes to the same path are strictly ordered and coalesced when queued back-to-back.
+pub fn save_config_async(path: PathBuf, text: String, private: bool) {
+    static WRITER: OnceLock<mpsc::Sender<(PathBuf, String, bool)>> = OnceLock::new();
+    let tx = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, String, bool)>();
+        let _ = std::thread::Builder::new()
+            .name("tact-config-writer".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    // Coalesce bursty back-to-back saves to the same file, preserving order across files.
+                    let mut pending = vec![first];
+                    while let Ok(next) = rx.try_recv() {
+                        if let Some(slot) = pending.iter_mut().find(|(p, _, _)| *p == next.0) {
+                            *slot = next;
+                        } else {
+                            pending.push(next);
+                        }
+                    }
+                    for (p, body, priv_flag) in pending {
+                        let _ = save_config(&p, &body, priv_flag);
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send((path, text, private));
 }
 
 /// Stores `text` at `path`. If that fails, what was there before is still there.

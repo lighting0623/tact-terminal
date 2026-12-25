@@ -579,4 +579,54 @@ mod tests {
             assert_eq!(found, completed, "{line}");
         }
     }
+
+    #[tokio::test]
+    async fn his_completes_to_history_not_midword_executables() {
+        struct UbuntuMock;
+        #[async_trait]
+        impl CompletionEnv for UbuntuMock {
+            async fn list_dir(&self, _dir: &str) -> Result<Vec<DirEntryInfo>> {
+                Ok(vec![])
+            }
+            async fn run_generator(&self, _cmd: &str, _cwd: &str) -> Result<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn list_path_executables(&self) -> Result<Vec<String>> {
+                Ok(vec![
+                    "run-this-one".into(),
+                    "pwhistory_helper".into(),
+                    "my-foo-tool".into(),
+                ])
+            }
+            fn ssh_hosts(&self) -> Vec<(String, String)> {
+                vec![]
+            }
+            fn home_dir(&self) -> String {
+                "/root".into()
+            }
+        }
+
+        let env: Arc<dyn CompletionEnv> = Arc::new(UbuntuMock);
+        let engine = CompletionEngine::new();
+        let res = engine.complete("his", 3, "/root", &env).await;
+        assert!(!res.guess, "exact prefix match history should not be a guess");
+        assert_eq!(
+            res.items.first().map(|i| i.label.as_str()),
+            Some("history"),
+            "expected history first, got {:?}",
+            res.items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        );
+        assert!(
+            !res.items.iter().any(|i| i.label == "run-this-one"),
+            "mid-word substring run-this-one must not pollute prefix matches"
+        );
+
+        // A mid-word-only substring match for a command name must be marked as a guess
+        // so the first Tab shows suggestions instead of hijacking the typed text.
+        let mid = engine.complete("stor", 4, "/root", &env).await;
+        assert!(
+            mid.guess,
+            "mid-word command match should be marked guess=true"
+        );
+    }
 }

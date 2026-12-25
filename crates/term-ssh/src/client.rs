@@ -276,14 +276,14 @@ impl SshConnection {
         let handle = Arc::new(handle);
         let shows_menu = shows_menu(&opts.profile, is_jumpserver);
 
-        // Channel 1: Interactive PTY + Shell
-        let mut pty_channel = handle
-            .channel_open_session()
-            .await
-            .context("failed to open SSH shell channel")?;
+        // Channel 1: Interactive PTY + Shell (bounded timeout so stalled servers never hang UI)
+        let mut pty_channel = tokio::time::timeout(Duration::from_secs(10), async {
+            let ch = handle
+                .channel_open_session()
+                .await
+                .context("failed to open SSH shell channel")?;
 
-        pty_channel
-            .request_pty(
+            ch.request_pty(
                 true,
                 "xterm-256color",
                 opts.cols.max(1),
@@ -295,32 +295,40 @@ impl SshConnection {
             .await
             .context("failed to allocate remote PTY")?;
 
-        let enable_agent_fwd = opts.forward_agent || opts.profile.forward_agent;
-        if enable_agent_fwd
-            && resolve_agent_socket(opts.agent_socket.as_deref()).is_some()
-            && let Err(err) = pty_channel.agent_forward(false).await
-        {
-            tracing::warn!("SSH agent forwarding request failed: {err}");
-        }
+            let enable_agent_fwd = opts.forward_agent || opts.profile.forward_agent;
+            if enable_agent_fwd
+                && resolve_agent_socket(opts.agent_socket.as_deref()).is_some()
+                && let Err(err) = ch.agent_forward(false).await
+            {
+                tracing::warn!("SSH agent forwarding request failed: {err}");
+            }
 
-        pty_channel
-            .request_shell(true)
-            .await
-            .context("failed to start remote interactive shell")?;
+            ch.request_shell(true)
+                .await
+                .context("failed to start remote interactive shell")?;
+            Ok::<_, anyhow::Error>(ch)
+        })
+        .await
+        .map_err(|_| anyhow!("打开远端 Shell 通道超时（10s）"))??;
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ShellControl>();
         // The menu comes back after each host, so there the session looks after it.
         let auto_warpify = opts.profile.auto_warpify && !shows_menu;
         let mut hook = term_core::RemoteHookInstaller::starting_in(opts.start_in);
 
-        // Channel 2: Multiplexed SFTP subsystem (non-fatal if bastion/server disables SFTP)
-        let (sftp, remote_home) = match open_sftp_subsystem(&handle).await {
-            Ok((client, home)) => (Some(Arc::new(client)), home),
-            Err(err) => {
-                tracing::warn!("SFTP subsystem unavailable on {}: {err}", opts.profile.host);
-                (None, "/".to_string())
-            }
-        };
+        // Channel 2: Multiplexed SFTP subsystem (non-fatal & 5s-bounded so slow SFTP never stalls shell)
+        let (sftp, remote_home) =
+            match tokio::time::timeout(Duration::from_secs(5), open_sftp_subsystem(&handle)).await {
+                Ok(Ok((client, home))) => (Some(Arc::new(client)), home),
+                Ok(Err(err)) => {
+                    tracing::warn!("SFTP subsystem unavailable on {}: {err}", opts.profile.host);
+                    (None, "/".to_string())
+                }
+                Err(_) => {
+                    tracing::warn!("SFTP subsystem timed out on {}", opts.profile.host);
+                    (None, "/".to_string())
+                }
+            };
 
         // Port Forwarding Manager (auto-starts rules marked `auto_start`)
         let tunnels = Arc::new(TunnelManager::new(
@@ -707,7 +715,18 @@ async fn connect(
     handler: ClientHandler,
 ) -> Result<(Handle<ClientHandler>, Watch)> {
     let (stream, watch) = Watch::connect(&profile.host, profile.port).await?;
-    let handle = client::connect_stream(config, stream, handler).await?;
+    let handle = tokio::time::timeout(
+        Duration::from_secs(12),
+        client::connect_stream(config, stream, handler),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "SSH 握手超时（12s），请确认 {}:{} 运行着 SSH 服务",
+            profile.host,
+            profile.port
+        )
+    })??;
     Ok((handle, watch))
 }
 
@@ -774,20 +793,27 @@ async fn establish_authenticated_handle(
                 is_jumpserver: Arc::clone(&is_jumpserver),
             };
             let (mut hop_handle, watch) = if let Some(prev) = jump_handles.last() {
-                let tunnel = prev
-                    .channel_open_direct_tcpip(
+                let tunnel = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    prev.channel_open_direct_tcpip(
                         jump_opts.profile.host.clone(),
                         jump_opts.profile.port as u32,
                         "127.0.0.1",
                         0,
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("跳板链无法隧道连接至下一跳 {}", jump_opts.profile.host)
-                    })?;
-                let handle = client::connect_stream(jump_cfg, tunnel.into_stream(), jump_handler)
-                    .await
-                    .with_context(|| format!("连接跳板节点 {} 失败", jump_opts.profile.host))?;
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow!("跳板链连接下一跳 {} 超时（12s）", jump_opts.profile.host))?
+                .with_context(|| {
+                    format!("跳板链无法隧道连接至下一跳 {}", jump_opts.profile.host)
+                })?;
+                let handle = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    client::connect_stream(jump_cfg, tunnel.into_stream(), jump_handler),
+                )
+                .await
+                .map_err(|_| anyhow!("跳板节点 {} SSH 握手超时（12s）", jump_opts.profile.host))?
+                .with_context(|| format!("连接跳板节点 {} 失败", jump_opts.profile.host))?;
                 (handle, Watch::nothing())
             } else {
                 connect(&jump_opts.profile, jump_cfg, jump_handler)
@@ -796,29 +822,41 @@ async fn establish_authenticated_handle(
             };
 
             let is_jumpserver = is_jumpserver.load(Ordering::Relaxed);
-            log_in(&mut hop_handle, &watch, &jump_opts, is_jumpserver)
-                .await
-                .map_err(|err| match err {
-                    LoginError::Cancelled => err.into(),
-                    // The password of the target would not help here.
-                    _ => anyhow!("跳板机「{}」登录失败：{err}", jump_opts.profile.name),
-                })?;
+            within(
+                Duration::from_secs(15),
+                jump_opts.asker.as_ref(),
+                log_in(&mut hop_handle, &watch, &jump_opts, is_jumpserver),
+            )
+            .await
+            .ok_or_else(|| anyhow!("跳板机「{}」登录超时（15s）", jump_opts.profile.name))?
+            .map_err(|err| match err {
+                LoginError::Cancelled => err.into(),
+                // The password of the target would not help here.
+                _ => anyhow!("跳板机「{}」登录失败：{err}", jump_opts.profile.name),
+            })?;
             jump_handles.push(Arc::new(hop_handle));
         }
 
         let last_jump = jump_handles.last().expect("non-empty jump chain");
-        let tunnel = last_jump
-            .channel_open_direct_tcpip(
+        let tunnel = tokio::time::timeout(
+            Duration::from_secs(12),
+            last_jump.channel_open_direct_tcpip(
                 opts.profile.host.clone(),
                 opts.profile.port as u32,
                 "127.0.0.1",
                 0,
-            )
-            .await
-            .context("无法通过跳板机打开目标主机隧道")?;
-        let handle = client::connect_stream(cfg, tunnel.into_stream(), handler)
-            .await
-            .with_context(|| format!("经由跳板机连接 {} 失败", opts.profile.host))?;
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("经由跳板机连接 {} 超时（12s）", opts.profile.host))?
+        .context("无法通过跳板机打开目标主机隧道")?;
+        let handle = tokio::time::timeout(
+            Duration::from_secs(12),
+            client::connect_stream(cfg, tunnel.into_stream(), handler),
+        )
+        .await
+        .map_err(|_| anyhow!("经由跳板机与 {} SSH 握手超时（12s）", opts.profile.host))?
+        .with_context(|| format!("经由跳板机连接 {} 失败", opts.profile.host))?;
         (handle, Watch::nothing())
     } else {
         connect(&opts.profile, cfg, handler)
@@ -827,7 +865,13 @@ async fn establish_authenticated_handle(
     };
 
     let is_jumpserver = is_jumpserver.load(Ordering::Relaxed);
-    log_in(&mut handle, &watch, opts, is_jumpserver).await?;
+    within(
+        Duration::from_secs(15),
+        opts.asker.as_ref(),
+        log_in(&mut handle, &watch, opts, is_jumpserver),
+    )
+    .await
+    .ok_or_else(|| anyhow!("SSH 登录认证超时（15s），服务器未响应"))??;
     Ok(LoggedIn {
         handle,
         jump_handles,

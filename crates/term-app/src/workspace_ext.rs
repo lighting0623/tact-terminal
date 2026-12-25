@@ -490,16 +490,22 @@ impl WorkspaceView {
 
         if let Some(profile) = maybe_ssh {
             // Spawn a parallel SSH pane for the same host (or user can switch later)
-            self.connecting_label = Some(format!("正在连接 {}…", profile.name));
-            cx.notify();
+            let endpoint = format!("{}@{}:{}", profile.user, profile.host, profile.port);
+            let connect_id = self.begin_connecting(
+                profile.name.clone(),
+                endpoint,
+                "正在分屏建立 SSH 连接…".into(),
+                cx,
+            );
             let store_arc = Arc::clone(&self.host_store);
+            let store_snapshot = store_arc.read().clone();
             let ui_tx = self.ui_tx.clone();
             let rt_handle = self.rt.clone();
             let profile_clone = profile.clone();
             let agent_socket = self.effective_agent_socket_opt();
             let forward_agent = profile.forward_agent || self.settings.ssh_forward_agent_default;
             let asker = self.login_asker().for_passwords_too();
-            self.rt.spawn(async move {
+            let task = self.rt.spawn(async move {
                 let opts = SshConnectOptions {
                     profile: profile_clone.clone(),
                     password: None,
@@ -514,7 +520,6 @@ impl WorkspaceView {
                     start_in: None,
                 };
                 let store_for_hosts = Arc::clone(&store_arc);
-                let store_snapshot = SshHostStore::load_default();
                 match TerminalSession::connect_ssh(
                     opts,
                     &store_snapshot,
@@ -525,6 +530,7 @@ impl WorkspaceView {
                 {
                     Ok(session) => {
                         let _ = ui_tx.send(UiEvent::SplitPaneConnected {
+                            connect_id,
                             tab_id,
                             layout,
                             profile: profile_clone,
@@ -533,12 +539,14 @@ impl WorkspaceView {
                     }
                     Err(error) => {
                         let _ = ui_tx.send(UiEvent::SshConnectFailed {
+                            connect_id,
                             profile: profile_clone,
                             error,
                         });
                     }
                 }
             });
+            self.attach_connecting_abort(connect_id, task.abort_handle());
         } else {
             let store = Arc::clone(&self.host_store);
             let cwd = tab.session.cwd();
@@ -866,19 +874,21 @@ impl WorkspaceView {
         jump_password: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.connecting_label = Some(if profile.proxy_jump.is_some() {
-            format!("正在经过跳板机连接 {}…", profile.name)
+        let endpoint = format!("{}:{}", profile.host, profile.port);
+        let detail = if profile.proxy_jump.is_some() {
+            "正在经由跳板机建立 RDP 隧道…".to_string()
         } else {
-            format!("正在打开 {}…", profile.name)
-        });
+            "正在打开 RDP 远程桌面…".to_string()
+        };
+        let connect_id = self.begin_connecting(profile.name.clone(), endpoint, detail, cx);
         self.modal = ActiveModal::None;
         cx.notify();
 
+        let store_snapshot = self.host_store.read().clone();
         let ui_tx = self.ui_tx.clone();
         let profile_clone = profile.clone();
         let asker = self.login_asker();
-        self.rt.spawn(async move {
-            let store_snapshot = SshHostStore::load_default();
+        let task = self.rt.spawn(async move {
             match term_ssh::ActiveRdpSession::launch(
                 profile_clone.clone(),
                 &store_snapshot,
@@ -888,16 +898,21 @@ impl WorkspaceView {
             .await
             {
                 Ok(session) => {
-                    let _ = ui_tx.send(UiEvent::RdpConnected { session });
+                    let _ = ui_tx.send(UiEvent::RdpConnected {
+                        connect_id,
+                        session,
+                    });
                 }
                 Err(error) => {
                     let _ = ui_tx.send(UiEvent::RdpConnectFailed {
+                        connect_id,
                         profile: profile_clone,
                         error,
                     });
                 }
             }
         });
+        self.attach_connecting_abort(connect_id, task.abort_handle());
     }
 
     pub fn reopen_rdp_session(&mut self, id: Uuid, cx: &mut Context<Self>) {

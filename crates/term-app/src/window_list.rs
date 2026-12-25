@@ -871,7 +871,6 @@ impl WorkspaceView {
             )
             .children(self.render_host_btns(cx))
             .children(split)
-            .child(self.render_tunnels_btn(cx))
             .child(self.render_spaces_btn(cx))
             .child(self.render_more_btn(cx))
             .when(!is_mac, |el| {

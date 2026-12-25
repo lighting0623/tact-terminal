@@ -7,7 +7,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 APP_NAME="Tact"
 BIN_NAME="tact"
-VERSION="${VERSION:-1.0.0}"
+CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="${VERSION:-${CARGO_VER:-1.0.0}}"
 ARCH="${1:-arm64}"
 
 case "$ARCH" in

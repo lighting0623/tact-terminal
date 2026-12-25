@@ -432,7 +432,7 @@ impl AppSettings {
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = term_core::save_config(&Self::config_path(), &json, false);
+            term_core::save_config_async(Self::config_path(), json, false);
         }
     }
 

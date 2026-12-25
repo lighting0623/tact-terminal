@@ -141,8 +141,14 @@ impl WorkspaceView {
         self.login_dialogs.push_back(dialog);
     }
 
-    pub(crate) fn login_failed(&mut self, profile: SshHostProfile, error: &anyhow::Error) {
-        self.connecting_label = None;
+    pub(crate) fn login_failed(
+        &mut self,
+        connect_id: Option<u64>,
+        profile: SshHostProfile,
+        error: &anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_connecting(connect_id);
         let reason = error.downcast_ref::<LoginError>();
         if let Some(LoginError::NeedsPassword { was_refused }) = reason {
             self.ask_for_password(profile, None, *was_refused);
@@ -151,14 +157,21 @@ impl WorkspaceView {
         self.start_window = None;
         self.upload_wanted = None;
         if reason != Some(&LoginError::Cancelled) {
-            self.show_connect_error(&profile, error);
+            self.show_connect_error(&profile, error, cx);
         }
     }
 
-    pub(crate) fn show_connect_error(&mut self, profile: &SshHostProfile, error: &anyhow::Error) {
+    pub(crate) fn show_connect_error(
+        &mut self,
+        profile: &SshHostProfile,
+        error: &anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = format!("连接 {} 失败：{error:#}", profile.name);
         if let Some(tab) = self.active_tab_mut() {
-            tab.status_banner = Some((format!("连接 {} 失败：{error:#}", profile.name), true));
+            tab.status_banner = Some((msg.clone(), true));
         }
+        self.show_toast(msg, cx);
     }
 
     /// Brings up the next dialog of a login if there is room for it, and takes away a question that

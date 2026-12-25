@@ -567,9 +567,17 @@ impl SpaceStore {
     }
 
     pub fn save(&self) {
-        let _ = self.save_to(&Self::config_path());
+        let mut clean = self.clone();
+        clean.spaces.retain(|s| !s.kind.is_agent());
+        if clean.spaces.is_empty() {
+            clean.spaces = Space::default_spaces();
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&clean) {
+            term_core::save_config_async(Self::config_path(), json, false);
+        }
     }
 
+    #[cfg(test)]
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let mut clean = self.clone();
         clean.spaces.retain(|s| !s.kind.is_agent());

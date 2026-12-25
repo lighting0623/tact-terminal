@@ -318,6 +318,8 @@ pub struct TerminalPane {
     pub history_idx: Option<usize>,
     pub history_draft: String,
     pub completion: CompletionMenu,
+    /// Shared latest completion request id for debouncing & cancelling superseded background lookups.
+    pub completion_latest_req: Arc<std::sync::atomic::AtomicU64>,
     pub block_filter: String,
     pub filter_active: bool,
     pub search_case_sensitive: bool,
@@ -343,6 +345,7 @@ pub struct TerminalPane {
     pub ssh_profile: Option<SshHostProfile>,
     pub is_production: bool,
     pub remote_metrics: Option<RemoteMetrics>,
+    pub metrics_rev: u64,
     pub cpu_delta: CpuDeltaState,
     /// When `cpu_delta` was taken.
     pub measured_at: Option<Instant>,
@@ -417,6 +420,7 @@ impl TerminalPane {
     /// line, as nobody can tell whether it has got there.
     pub fn lose(&mut self, reason: String) {
         self.disconnected_msg = Some(reason);
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
         self.status_banner = None;
         self.run_next = None;
         self.sftp_loading = false;
@@ -446,6 +450,7 @@ impl TerminalPane {
         let _ = session.resize(cols, rows);
         self.session = session;
         self.disconnected_msg = None;
+        self.metrics_rev = self.metrics_rev.wrapping_add(1);
         self.opened_at = Instant::now();
         self.open_since = Local::now();
         self.sent = None;
@@ -553,6 +558,7 @@ impl TerminalPane {
             history_idx: None,
             history_draft: String::new(),
             completion: CompletionMenu::default(),
+            completion_latest_req: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             block_filter: String::new(),
             filter_active: false,
             search_case_sensitive: false,
@@ -575,6 +581,7 @@ impl TerminalPane {
             ssh_profile,
             is_production,
             remote_metrics: None,
+            metrics_rev: 0,
             cpu_delta: CpuDeltaState::default(),
             measured_at: None,
             samples: VecDeque::new(),

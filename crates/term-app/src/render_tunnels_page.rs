@@ -7,17 +7,14 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{
-    ClipboardItem, Context, Div, FontWeight, IntoElement, MouseButton, Stateful, div, prelude::*,
-    px,
-};
+use gpui::{ClipboardItem, Context, Div, FontWeight, IntoElement, MouseButton, div, prelude::*, px};
 use term_ssh::{
     DaemonConnState, DaemonTunnelSnapshot, ForwardKind, HostProtocol, PortForwardRule,
     SshHostProfile, VaultStatus, format_human_size,
 };
 use uuid::Uuid;
 
-use crate::icons::{Icons, icon, make_tooltip};
+use crate::icons::{Icons, icon};
 use crate::modals::{PageTabKind, WorkspacePage};
 use crate::reconnect::can_log_in_alone;
 use crate::text_field::Field;
@@ -354,61 +351,6 @@ impl WorkspaceView {
             });
         });
         cx.notify();
-    }
-
-    /// Titlebar quick button for the persistent SSH Tunnels center, showing a live green dot when
-    /// tunnels are connected or an amber dot while auto-reconnecting.
-    pub(crate) fn render_tunnels_btn(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = self.theme;
-        let active = self.shared.tunnel_daemon.active_rule_count();
-        let reconnecting = self.shared.tunnel_daemon.reconnecting_host_count();
-        let is_on_page = self.page == WorkspacePage::Tunnels;
-        let tip = match (active, reconnecting) {
-            (0, _) => "SSH 常驻隧道".to_string(),
-            (n, 0) => format!("SSH 常驻隧道（{n} 条保持连接中）"),
-            (n, r) => format!("SSH 常驻隧道（{n} 条运行中 · {r} 台自动重连中）"),
-        };
-        let dot_color = if reconnecting > 0 {
-            theme.accent_yellow
-        } else {
-            theme.accent_green
-        };
-        div()
-            .id("open-tunnels-btn")
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(28.0))
-            .rounded(ui::CONTROL_RADIUS)
-            .cursor_pointer()
-            .when(is_on_page, |el| el.bg(theme.active_tab_bg))
-            .hover(move |s| s.bg(theme.hover_bg))
-            .tooltip(make_tooltip(tip, theme))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.open_tunnels_page(None, cx)),
-            )
-            .child(icon(
-                Icons::LINK,
-                px(14.0),
-                if is_on_page || active > 0 {
-                    theme.accent_warp
-                } else {
-                    theme.text_secondary
-                },
-            ))
-            .when(active > 0, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .size(px(6.5))
-                        .rounded_full()
-                        .bg(dot_color),
-                )
-            })
     }
 
     pub fn render_tunnels_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

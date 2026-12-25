@@ -112,9 +112,20 @@ pub(crate) fn configure_keepalive_tcp(stream: &std::net::TcpStream) {
 /// out with the answer that the server has hung up.
 pub(crate) struct Watch(Option<TcpStream>);
 
+/// Default TCP dial timeout so unreachable or firewalled hosts fail fast instead of hanging for 75s+.
+pub(crate) const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Watch {
     pub(crate) async fn connect(host: &str, port: u16) -> io::Result<(TcpStream, Self)> {
-        let stream = TcpStream::connect((host, port)).await?.into_std()?;
+        let tcp = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("连接 {host}:{port} 超时（10s），请检查网络或防火墙"),
+                )
+            })??;
+        let stream = tcp.into_std()?;
         configure_keepalive_tcp(&stream);
         let watched = stream.try_clone().and_then(TcpStream::from_std).ok();
         Ok((TcpStream::from_std(stream)?, Self(watched)))

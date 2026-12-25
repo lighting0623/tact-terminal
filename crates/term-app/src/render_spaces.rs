@@ -10,7 +10,7 @@ use term_mcp::McpSecurityPolicy;
 use uuid::Uuid;
 
 use crate::icons::{Icons, app_logo, icon};
-use crate::modals::WorkspacePage;
+use crate::modals::{ActiveModal, WorkspacePage};
 use crate::render_blocks::short_path;
 use crate::render_panels::TABBAR_H;
 use crate::shortcuts::ShortcutAction;
@@ -413,6 +413,181 @@ impl WorkspaceView {
                         |el, delta| el.mt(px((1.0 - delta) * -10.0)).opacity(delta),
                     ),
             )
+    }
+
+    /// Top-center animated connection progress card shown while dialing an SSH or RDP host,
+    /// with a smooth GPU-animated sweeping bar, 3-dot wave, elapsed timer, and instant Cancel button.
+    pub fn render_connecting_card(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if matches!(
+            self.modal,
+            ActiveModal::PasswordPrompt(_) | ActiveModal::LoginQuestion(_)
+        ) {
+            return None;
+        }
+        let st = self.connecting.as_ref()?;
+        let theme = self.theme;
+        let elapsed_secs = st.started_at.elapsed().as_secs_f32();
+        let reduce = cx.reduce_motion();
+        if !reduce {
+            window.request_animation_frame();
+        }
+        // Smooth continuous sweep (0.0 -> 1.0 -> 0.0 every 1.4s) + 3-dot wave pulse
+        let phase = (elapsed_secs / 1.4) % 1.0;
+        let sweep_t = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+        let bar_w = 112.0_f32;
+        let card_w = 368.0_f32;
+        let bar_x = sweep_t * (card_w - bar_w);
+
+        let dot_alpha = |idx: usize| -> f32 {
+            if reduce {
+                return 0.75;
+            }
+            let wave = ((elapsed_secs * 5.2 - idx as f32 * 0.85).sin() + 1.0) * 0.5;
+            0.28 + 0.72 * wave
+        };
+        let elapsed_label = format!("{elapsed_secs:.1}s");
+        let host_name = st.host_name.clone();
+        let subtitle = format!("{} · {}", st.detail, st.endpoint);
+        let accent = theme.accent_warp;
+
+        Some(
+            div()
+                .absolute()
+                .top(px(54.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id(("connecting-card", st.id))
+                        .occlude()
+                        .relative()
+                        .w(px(card_w))
+                        .overflow_hidden()
+                        .rounded(px(12.0))
+                        .bg(theme.popup_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow(theme.popover_shadows())
+                        // Top sweeping accent shimmer track
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.5))
+                                .bg(theme.hover_bg)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(bar_x))
+                                        .w(px(bar_w))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_3p5()
+                                .py_2p5()
+                                .pt(px(11.0))
+                                // Pulsing icon badge
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(30.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.active_tab_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .child(icon(Icons::SERVER, px(14.0), accent)),
+                                )
+                                // Host title, live wave dots & endpoint
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.text_primary)
+                                                        .child(host_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .children((0..3).map(|idx| {
+                                                            let mut c = accent;
+                                                            c.a *= dot_alpha(idx);
+                                                            div()
+                                                                .size(px(4.5))
+                                                                .rounded_full()
+                                                                .bg(c)
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(elapsed_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(subtitle),
+                                        ),
+                                )
+                                // Instant cancel button
+                                .child(ui::secondary_btn(
+                                    theme,
+                                    "cancel-connecting-btn",
+                                    "取消",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cancel_connecting(cx);
+                                    }),
+                                )),
+                        )
+                        .with_animation(
+                            ("connecting-enter", st.id),
+                            Animation::new(Duration::from_millis(180))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| el.mt(px((1.0 - delta) * -10.0)).opacity(0.2 + 0.8 * delta),
+                        ),
+                ),
+        )
     }
 
     /// All spaces as cards.
