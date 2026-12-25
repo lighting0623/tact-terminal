@@ -4,7 +4,7 @@ use gpui::{Context, Div, FontWeight, IntoElement, MouseButton, div, prelude::*, 
 use term_ssh::format_human_size;
 
 use crate::icons::{Icons, icon};
-use crate::modals::{ActiveModal, SettingsCategory};
+use crate::modals::ActiveModal;
 use crate::ui;
 use crate::updater::{
     APP_VERSION, AvailableUpdate, DEFAULT_UPDATE_SERVER_URL, InstallAction, UpdateCheckOutcome,
@@ -229,7 +229,7 @@ impl WorkspaceView {
             )
         } else if st.checking {
             (
-                "正在连接更新源…".to_string(),
+                "正在检查更新…".to_string(),
                 theme.accent_blue,
                 theme.chosen_bg,
             )
@@ -668,52 +668,38 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
+                    .gap_2()
                     .pt_1()
-                    .child(ui::row_action(
+                    .when(!avail.mandatory && !st.downloading, |el| {
+                        el.child(ui::secondary_btn(
+                            theme,
+                            "update-dialog-skip",
+                            "跳过此版本",
+                            cx.listener(|this, _, _, cx| this.skip_available_update(cx)),
+                        ))
+                    })
+                    .when(!st.downloading, |el| {
+                        el.child(ui::secondary_btn(
+                            theme,
+                            "update-dialog-later",
+                            "稍后",
+                            cx.listener(|this, _, _, cx| this.close_dialog(cx)),
+                        ))
+                    })
+                    .child(ui::primary_icon_btn(
                         theme,
-                        "update-dialog-settings",
-                        "更新设置",
+                        "update-dialog-install",
+                        Icons::DOWNLOAD,
+                        if st.downloading {
+                            "正在下载…"
+                        } else {
+                            "立即下载并更新"
+                        },
                         cx.listener(|this, _, _, cx| {
-                            this.modal = ActiveModal::None;
-                            this.open_settings_tab(Some(SettingsCategory::Updates), cx);
+                            this.start_download_and_install_update(cx);
                         }),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(!avail.mandatory && !st.downloading, |el| {
-                                el.child(ui::secondary_btn(
-                                    theme,
-                                    "update-dialog-skip",
-                                    "跳过此版本",
-                                    cx.listener(|this, _, _, cx| this.skip_available_update(cx)),
-                                ))
-                            })
-                            .when(!st.downloading, |el| {
-                                el.child(ui::secondary_btn(
-                                    theme,
-                                    "update-dialog-later",
-                                    "稍后",
-                                    cx.listener(|this, _, _, cx| this.close_dialog(cx)),
-                                ))
-                            })
-                            .child(ui::primary_icon_btn(
-                                theme,
-                                "update-dialog-install",
-                                Icons::DOWNLOAD,
-                                if st.downloading {
-                                    "正在下载…"
-                                } else {
-                                    "立即下载并更新"
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.start_download_and_install_update(cx);
-                                }),
-                            )),
-                    ),
+                    )),
             )
     }
 }
