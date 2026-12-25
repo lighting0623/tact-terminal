@@ -1,0 +1,38 @@
+[package]
+name = "term-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "tact"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+term-completer = { path = "../term-completer" }
+term-core = { path = "../term-core" }
+term-editor = { path = "../term-editor" }
+term-mcp = { path = "../term-mcp" }
+term-session = { path = "../term-session" }
+term-ssh = { path = "../term-ssh" }
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+
+[build-dependencies]
+winresource = "0.1"

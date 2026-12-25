@@ -1,0 +1,147 @@
+name: Release Tact (macOS & Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.1)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: amd64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (arm64 native)
+        if: matrix.arch == 'arm64'
+        run: cargo test --workspace
+
+      - name: Package macOS ${{ matrix.arch }} DMG
+        run: ./scripts/package_dmg.sh ${{ matrix.arch }}
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tact-macos-${{ matrix.arch }}
+          path: |
+            dist/Tact-*-${{ matrix.arch }}.dmg
+            dist/Tact-*-${{ matrix.arch }}.dmg.sha256
+
+  build-windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests (amd64 native)
+        if: matrix.arch == 'amd64'
+        run: cargo test --workspace
+
+      - name: Build Windows Release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin tact
+
+      - name: Package Windows NSIS Installer
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if (-not $ver) {
+            $tag = "${{ github.ref_name }}"
+            $ver = if ($tag -match '^v(.+)$') { $Matches[1] } else { "1.0.0" }
+          }
+          $arch = "${{ matrix.arch }}"
+          $bin = "target\${{ matrix.target }}\release\tact.exe"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" "/DARCH=$arch" "/DBIN_PATH=..\$bin" "scripts\installer.nsi"
+          $setup = "dist\Tact-$ver-$arch-setup.exe"
+          $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  $(Split-Path -Leaf $setup)" | Out-File -Encoding ascii "$setup.sha256"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tact-windows-${{ matrix.arch }}
+          path: |
+            dist/Tact-*-${{ matrix.arch }}-setup.exe
+            dist/Tact-*-${{ matrix.arch }}-setup.exe.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate latest.json & SHA256SUMS.txt
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
+          TACT_DIST_DIR="release-assets" \
+          ./scripts/publish_github.sh "$VER" --stage-only \
+            release-assets/Tact-*.dmg release-assets/Tact-*.exe
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Tact ${{ github.ref_name }}"
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-assets/Tact-*.dmg
+            release-assets/Tact-*.exe
+            release-assets/latest.json
+            release-assets/SHA256SUMS.txt

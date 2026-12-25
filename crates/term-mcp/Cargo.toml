@@ -1,0 +1,15 @@
+[package]
+name = "term-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+term-core = { path = "../term-core" }
+tokio.workspace = true
+uuid.workspace = true

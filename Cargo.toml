@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/term-core",
+    "crates/term-editor",
+    "crates/term-completer",
+    "crates/term-ssh",
+    "crates/term-session",
+    "crates/term-mcp",
+    "crates/term-app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "7.0"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+nucleo-matcher = "0.3.1"
+parking_lot = "0.13"
+portable-pty = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+russh = "0.66"
+russh-sftp = "4.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+socket2 = "0.6"
+tokio = { version = "1.45", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+vte = "0.15"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

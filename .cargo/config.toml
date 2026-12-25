@@ -1,0 +1,8 @@
+# Windows: put the C runtime into tact.exe. Otherwise it does not start on a computer
+# where nobody has installed the Visual C++ runtime (VCRUNTIME140.dll).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Tests get a home of their own.
+[target.'cfg(unix)']
+runner = "scripts/with_test_home.sh"
