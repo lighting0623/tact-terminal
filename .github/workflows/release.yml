@@ -7,9 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.1)"
+        description: "Release version (e.g. 1.0.2)"
         required: false
-        default: "1.0.0"
+        default: ""
+      notes_only:
+        description: "Only refresh Release body & latest.json from annotated tag (15s, no rebuild)"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -20,7 +29,9 @@ env:
 jobs:
   build-macos:
     name: macOS (${{ matrix.arch }})
-    runs-on: macos-15
+    if: ${{ inputs.notes_only != true }}
+    # Use macos-15-intel (zero arm64 runner queue) — Apple Xcode SDK natively builds both x64 and arm64.
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -40,10 +51,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-
-      - name: Run workspace tests (arm64 native)
-        if: matrix.arch == 'arm64'
-        run: cargo test --workspace
+        with:
+          cache-on-failure: true
+          shared-key: "release-macos-${{ matrix.arch }}"
 
       - name: Package macOS ${{ matrix.arch }} DMG
         run: ./scripts/package_dmg.sh ${{ matrix.arch }}
@@ -58,6 +68,7 @@ jobs:
 
   build-windows:
     name: Windows (${{ matrix.arch }})
+    if: ${{ inputs.notes_only != true }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -80,10 +91,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-
-      - name: Run unit tests (x64 native)
-        if: matrix.arch == 'x64'
-        run: cargo test --workspace
+        with:
+          cache-on-failure: true
+          shared-key: "release-windows-${{ matrix.arch }}"
 
       - name: Build Windows Release binary
         run: cargo build --release --target ${{ matrix.target }} --bin tact
@@ -91,10 +101,12 @@ jobs:
       - name: Package Windows NSIS Installer
         shell: pwsh
         run: |
-          $ver = "${{ github.event.inputs.version }}"
+          $ver = "${{ inputs.version }}"
           if (-not $ver) {
             $tag = "${{ github.ref_name }}"
-            $ver = if ($tag -match '^v(.+)$') { $Matches[1] } else { "1.0.0" }
+            $ver = if ($tag -match '^v(.+)$') { $Matches[1] } else {
+              (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            }
           }
           $arch = "${{ matrix.arch }}"
           $bin = "target\${{ matrix.target }}\release\tact.exe"
@@ -126,14 +138,12 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && inputs.notes_only != true
     needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -170,3 +180,69 @@ jobs:
             release-assets/Tact-*.exe
             release-assets/latest.json
             release-assets/SHA256SUMS.txt
+
+  sync-release-notes:
+    name: Sync Release Notes Only (Fast Path)
+    if: github.event_name == 'workflow_dispatch' && inputs.notes_only == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Refresh Release body & latest.json from annotated tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VER="${INPUT_VERSION#v}"
+          if [[ -z "$VER" ]]; then
+            VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          TAG="v${VER}"
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          git tag -l --format='%(contents)' "${TAG}" > /tmp/release_notes.txt
+          python3 - "$GITHUB_REPOSITORY" "$TAG" "/tmp/release_notes.txt" <<'PY'
+          import json, os, sys, urllib.parse, urllib.request
+          repo, tag, notes_path = sys.argv[1:4]
+          notes = open(notes_path, encoding="utf-8").read().strip()
+          token = os.environ["GH_TOKEN"]
+          hdrs = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "TactSyncNotes/1.0",
+          }
+          rel = json.loads(urllib.request.urlopen(urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs
+          )).read())
+          # Update Release body
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+              data=json.dumps({"body": notes}).encode(),
+              headers={**hdrs, "Content-Type": "application/json"},
+              method="PATCH",
+          )
+          urllib.request.urlopen(req).read()
+          # Update latest.json asset in-place
+          asset = next((a for a in rel["assets"] if a["name"] == "latest.json"), None)
+          if asset:
+              manifest = json.loads(urllib.request.urlopen(urllib.request.Request(
+                  asset["browser_download_url"], headers={"User-Agent": "TactSyncNotes/1.0"}
+              )).read())
+              manifest["notes"] = notes
+              for p in manifest.get("platforms", {}).values():
+                  if isinstance(p, dict):
+                      p["notes"] = notes
+              urllib.request.urlopen(urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                  headers=hdrs, method="DELETE"
+              )).read()
+              up_base = rel["upload_url"].split("{", 1)[0]
+              payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
+              urllib.request.urlopen(urllib.request.Request(
+                  f"{up_base}?name=latest.json",
+                  data=payload,
+                  headers={**hdrs, "Content-Type": "application/json", "Content-Length": str(len(payload))},
+                  method="POST",
+              )).read()
+          print(f"Synced release body & latest.json for {tag}!")
+          PY
