@@ -1,0 +1,86 @@
+name: "🐛 问题反馈 / Bug Report"
+description: 反馈程序崩溃、界面渲染异常、SSH / SFTP / 隧道连接失败、补全或快捷键异常等问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请尽量填写以下信息以便快速定位与复现。
+        > **隐私提醒**：上传截图、录屏或日志前，请务必隐藏真实的服务器 IP、用户名、密码、私钥或 MCP Token。
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统与芯片架构
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / amd64)
+        - Windows 10 / 11 (x64 / amd64)
+        - Windows 11 (ARM64)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Tact 版本号
+      description: 可在「偏好设置 → 关于与更新」中查看
+      placeholder: "例如：v1.0.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 所属模块
+      options:
+        - 块状终端 / 渲染与性能
+        - 输入框 / 智能补全 / 中文输入法
+        - 多工作区与窗口切换
+        - SSH / 堡垒机 / JumpServer / RDP
+        - SFTP 文件传输与断点续传
+        - 常驻持久 SSH 隧道
+        - MCP 服务与安全审批
+        - 主题 / 壁纸 / 快捷键 / 自动更新
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请简述实际发生了什么，以及你期望的正常行为是什么。
+      placeholder: "实际行为：\n期望行为："
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请列出能稳定触发该问题的操作步骤。
+      placeholder: |
+        1. 打开 Tact 并进入 ...
+        2. 执行命令 / 点击 ...
+        3. 出现异常 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 截图、录屏或终端日志（可选）
+      description: 可直接将截图或录屏拖入此处；如果是崩溃或 SSH 报错，欢迎粘贴脱敏后的日志输出。
+      placeholder: "粘贴报错日志或拖入截图..."
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已确认已移除截图与日志中的真实 IP、密码、私钥、Token 等敏感信息
+          required: true
+        - label: 我已搜索过现有 Issues，确认该问题尚未被重复提交
+          required: false

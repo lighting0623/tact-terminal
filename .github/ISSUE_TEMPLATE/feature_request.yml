@@ -1,0 +1,48 @@
+name: "✨ 功能建议 / Feature Request"
+description: 提出新功能想法、交互体验优化、协议适配或新平台支持建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出能让 Tact 更好用的想法！清晰的使用场景会帮助我们更快评估和落地。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 功能方向
+      options:
+        - 块状终端与交互体验
+        - 编辑器、历史与智能补全
+        - 多工作区与界面外观
+        - SSH / 堡垒机 / 常驻隧道 / RDP
+        - SFTP 传输与远程监控
+        - MCP 与 AI 协作
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 这个需求想解决什么实际工作流中的问题？
+      placeholder: "例如：在同时维护多套集群时，希望能够..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方案或交互效果
+      description: 描述你理想中的操作方式、快捷键或界面呈现。
+      placeholder: "期望效果..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 参考截图、示例或其他补充（可选）
+      description: 可拖入草图、参考界面或贴出相关资料链接。
