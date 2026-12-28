@@ -403,7 +403,7 @@ async fn shell_path() -> &'static str {
     PATH.get_or_init(|| std::env::var("PATH").unwrap_or_default())
 }
 
-fn executables_on(path_var: &str) -> Vec<String> {
+pub(crate) fn executables_on(path_var: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     for dir in std::env::split_paths(path_var) {
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -506,6 +506,30 @@ mod tests {
             found.windows(2).all(|w| w[0] < w[1]),
             "sorted, without duplicates"
         );
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn executables_on_ignores_subdirectories() {
+        let dir = std::env::temp_dir().join(format!("tact-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("doc")).unwrap();
+        let sample_name = if cfg!(windows) {
+            "tact_sample.exe"
+        } else {
+            "tact_sample"
+        };
+        std::fs::write(dir.join(sample_name), b"").unwrap();
+
+        let found = executables_on(dir.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!found.iter().any(|name| name == "doc"));
+        assert!(found.iter().any(|name| name == "tact_sample"));
     }
 }
 

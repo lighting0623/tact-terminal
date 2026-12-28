@@ -146,14 +146,14 @@ mod tests {
         let engine = CompletionEngine::new();
         let env: Arc<dyn CompletionEnv> = Arc::new(MockRemoteEnv);
 
-        // Partial command `doc` is flagged as invalid and suggests `docker` inline
+        // Partial command `docke` is flagged as invalid and suggests `docker` inline
         let invalid = |line: &str| engine.find_invalid_command_ranges(line, Dialect::Posix);
-        assert_eq!(invalid("doc"), vec![0..3]);
+        assert_eq!(invalid("docke"), vec![0..5]);
         assert!(invalid("docker ps").is_empty());
-        assert_eq!(invalid("RUST_LOG=info doc | grp"), vec![14..17, 20..23]);
+        assert_eq!(invalid("RUST_LOG=info docke | grp"), vec![14..19, 22..25]);
         assert!(invalid("./run.sh").is_empty());
 
-        let res = engine.complete("doc", 3, "/app", &env).await;
+        let res = engine.complete("docke", 5, "/app", &env).await;
         assert_eq!(res.inline_preview.as_deref(), Some("docker"));
         // Nothing is suggested before anything has been typed.
         for line in ["", "cat ", "cd /etc/"] {

@@ -1196,14 +1196,8 @@ fn collect_initial_known_commands(registry: &SpecRegistry) -> HashSet<String> {
         set.insert(spec.name.clone());
     }
     if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        set.insert(name.to_string());
-                    }
-                }
-            }
+        for bin in crate::provider::executables_on(&path_var) {
+            set.insert(bin);
         }
     }
     set
