@@ -53,8 +53,8 @@ jobs:
         with:
           name: tact-macos-${{ matrix.arch }}
           path: |
-            dist/Tact-*-${{ matrix.arch }}.dmg
-            dist/Tact-*-${{ matrix.arch }}.dmg.sha256
+            dist/Tact-*-macos-${{ matrix.arch }}.dmg
+            dist/Tact-*-macos-${{ matrix.arch }}.dmg.sha256
 
   build-windows:
     name: Windows (${{ matrix.arch }})
@@ -99,7 +99,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
           makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" "/DARCH=$arch" "/DBIN_PATH=..\$bin" "scripts\installer.nsi"
-          $setup = "dist\Tact-$ver-$arch-setup.exe"
+          $setup = "dist\Tact-$ver-windows-$arch-setup.exe"
           $setupHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
           "$setupHash  $(Split-Path -Leaf $setup)" | Out-File -Encoding ascii "$setup.sha256"
 
@@ -108,8 +108,8 @@ jobs:
         with:
           name: tact-windows-${{ matrix.arch }}
           path: |
-            dist/Tact-*-${{ matrix.arch }}-setup.exe
-            dist/Tact-*-${{ matrix.arch }}-setup.exe.sha256
+            dist/Tact-*-windows-${{ matrix.arch }}-setup.exe
+            dist/Tact-*-windows-${{ matrix.arch }}-setup.exe.sha256
 
   publish-release:
     name: Publish GitHub Release

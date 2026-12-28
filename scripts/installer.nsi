@@ -22,7 +22,7 @@ Unicode True
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 
 Name "${APP_NAME} ${APP_VERSION}"
-OutFile "..\dist\${APP_NAME}-${APP_VERSION}-${ARCH}-setup.exe"
+OutFile "..\dist\${APP_NAME}-${APP_VERSION}-windows-${ARCH}-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "Software\${APP_NAME}" "InstallDir"
 RequestExecutionLevel user

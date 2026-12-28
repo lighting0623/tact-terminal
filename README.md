@@ -105,10 +105,10 @@
 
 | 操作系统 | 芯片架构 | 安装包 |
 | :--- | :--- | :--- |
-| **macOS 12+** | Apple Silicon (`M 系列` / `arm64`) | [`Tact-latest-arm64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
-| **macOS 12+** | Intel (`x64` / `x86_64`) | [`Tact-latest-x64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
-| **Windows 10 / 11** | 64 位 (`x64` / `x86_64`) | [`Tact-latest-x64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
-| **Windows 11** | ARM64 (`arm64`) | [`Tact-latest-arm64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **macOS 12+** | Apple Silicon (`M 系列` / `arm64`) | [`Tact-latest-macos-arm64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **macOS 12+** | Intel (`x64` / `x86_64`) | [`Tact-latest-macos-x64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **Windows 10 / 11** | 64 位 (`x64` / `x86_64`) | [`Tact-latest-windows-x64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **Windows 11** | ARM64 (`arm64`) | [`Tact-latest-windows-arm64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
 
 > **自动更新**：每个发行版本均随附 `SHA256SUMS.txt` 与 `latest.json`。打开客户端「偏好设置 → 关于与更新」即可按本机平台与架构自动检测新版，下载后严格校验 SHA-256 并一键覆盖重启升级。
 

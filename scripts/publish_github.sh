@@ -13,7 +13,7 @@
 #   # Full or partial release via GitHub Personal Access Token (Contents: Read & write):
 #   GITHUB_TOKEN="ghp_xxx" ./scripts/publish_github.sh 1.0.1 \
 #     --notes "- 新增功能说明\n- 修复问题描述" \
-#     dist/Tact-1.0.1-arm64.dmg dist/Tact-1.0.1-x64.dmg
+#     dist/Tact-1.0.1-macos-arm64.dmg dist/Tact-1.0.1-macos-x64.dmg
 #
 #   # Generate latest.json + SHA256SUMS.txt in dist/ without uploading (for manual GitHub Web upload):
 #   ./scripts/publish_github.sh 1.0.0 --stage-only --notes "- Tact v1.0.0 首个正式版本"
@@ -50,10 +50,10 @@ done
 # Auto-discover version-matched installers in dist/ when no explicit files are passed.
 if [[ ${#FILES[@]} -eq 0 ]]; then
   for cand in \
-    "$DIST_DIR/Tact-${VERSION}-arm64.dmg" \
-    "$DIST_DIR/Tact-${VERSION}-x64.dmg" \
-    "$DIST_DIR/Tact-${VERSION}-x64-setup.exe" \
-    "$DIST_DIR/Tact-${VERSION}-arm64-setup.exe"; do
+    "$DIST_DIR/Tact-${VERSION}-macos-arm64.dmg" \
+    "$DIST_DIR/Tact-${VERSION}-macos-x64.dmg" \
+    "$DIST_DIR/Tact-${VERSION}-windows-x64-setup.exe" \
+    "$DIST_DIR/Tact-${VERSION}-windows-arm64-setup.exe"; do
     [[ -f "$cand" ]] && FILES+=("$cand")
   done
 fi

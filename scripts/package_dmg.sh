@@ -31,7 +31,7 @@ esac
 DIST_DIR="$ROOT_DIR/dist"
 BUILD_APP_DIR="$DIST_DIR/.app_stage_${ARCH}/${APP_NAME}.app"
 STAGE_DIR="$DIST_DIR/.dmg_stage_${ARCH}"
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-${ARCH}.dmg"
+DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-macos-${ARCH}.dmg"
 SHA_PATH="${DMG_PATH}.sha256"
 ICON_PATH="$ROOT_DIR/assets/AppIcon.icns"
 ICON_CATALOG="$ROOT_DIR/assets/Assets.car"
