@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo_light.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo_dark.png">
-  <img alt="Tact Logo" src="assets/logo_dark.png" width="88" height="88">
+  <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/assets/logo_light.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/assets/logo_dark.png">
+  <img alt="Tact Logo" src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/assets/logo_dark.png" width="88" height="88">
 </picture>
 
 # Tact
@@ -19,7 +19,7 @@
 
 <br>
 
-<img src="docs/media/hero-blocks.png" alt="Tact 块状终端、类编辑器输入框与中文智能补全" width="100%">
+<img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/hero-blocks.png" alt="Tact 块状终端、类编辑器输入框与中文智能补全" width="100%">
 
 <sub>macOS Metal / Windows DirectX GPU 加速渲染 · Warp 风格命令块 · 类文本编辑器输入行 · 55+ 中文命令参数补全</sub>
 
@@ -32,7 +32,7 @@
 针对同时维护本地开发、生产集群与测试环境的多任务场景，Tact 引入了隔离式 **多工作区（Workspaces）** 与临界阻尼弹簧缩放交互：
 
 <div align="center">
-  <img src="docs/media/workspace-switch.gif" alt="Tact 按住 Option+S 丝滑切换多工作区演示" width="100%">
+  <img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/workspace-switch.gif" alt="Tact 按住 Option+S 丝滑切换多工作区演示" width="100%">
 </div>
 
 - **按住 `⌥S`（Windows `Alt+S`）一键俯瞰**：当前终端以 GPU 弹簧动画平滑缩进「工作区全景网格」，每张卡片实时缩略展示对应工作区的命令块、当前目录与 Git 分支。
@@ -48,7 +48,7 @@
 在任意页面按下 `⌘K`，即可跨窗口、SSH 主机、工作区、运维模板与明暗主题极速模糊检索，支持 `@主机`、`#工作区`、`$模板`、`>操作`、`~主题` 前缀过滤。
 
 <div align="center">
-  <img src="docs/media/command-palette.png" alt="Tact 全局命令面板与模糊检索" width="100%">
+  <img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/command-palette.png" alt="Tact 全局命令面板与模糊检索" width="100%">
 </div>
 
 ### 企业级 SSH / 堡垒机 / 常驻持久隧道管理
@@ -56,7 +56,7 @@
 统一管理直连 SSH、`ProxyJump` 多跳跳板链、**JumpServer 堡垒机直连（支持 TOTP 动态口令）** 与 Windows RDP；主机分组支持多级嵌套且默认折叠，生产分组自带红标警示与高危命令二次确认。内置独立无终端后台隧道引擎，支持 `-L` 本地、`-R` 远端与 `-D` SOCKS5 常驻转发，网络抖动后自动指数退避重连且本地端口不中断。
 
 <div align="center">
-  <img src="docs/media/ssh-manager.png" alt="Tact SSH 主机管理、JumpServer 堡垒机与常驻隧道配置" width="100%">
+  <img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/ssh-manager.png" alt="Tact SSH 主机管理、JumpServer 堡垒机与常驻隧道配置" width="100%">
 </div>
 
 ### 20 套精选明暗主题与自定义壁纸
@@ -64,7 +64,7 @@
 内置 **Solarized、Catppuccin、Gruvbox、Tokyo Night、Rosé Pine、Kanagawa、Everforest、Flexoki、GitHub、One (Atom)** 十大家族共 20 套调优配色，支持浅色/深色自由搭配并随系统外观自动切换；内置 iTerm2 配色在线/本地导入，以及纯色、氛围渐变与自定义毛玻璃壁纸。
 
 <div align="center">
-  <img src="docs/media/themes-wallpaper.png" alt="Tact 主题库实时预览与壁纸外观设置" width="100%">
+  <img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/themes-wallpaper.png" alt="Tact 主题库实时预览与壁纸外观设置" width="100%">
 </div>
 
 ### 内置 MCP 服务与精细化安全审批（浅色主题预览）
@@ -72,7 +72,7 @@
 内置本地 Streamable HTTP 与 Stdio 桥接 MCP 服务，一键复制接入配置即可让 Claude、Cursor、Antigravity 等 AI 助手安全连接你的服务器与 SFTP 文件系统；支持「高危审批」「分组白名单」「只读安全」多级风控策略，高危操作实时弹窗确认。
 
 <div align="center">
-  <img src="docs/media/mcp-light.png" alt="Tact 内置 MCP 服务与安全审批策略（Catppuccin Latte 浅色主题）" width="100%">
+  <img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/mcp-light.png" alt="Tact 内置 MCP 服务与安全审批策略（Catppuccin Latte 浅色主题）" width="100%">
 </div>
 
 ### 原生 Windows 11 GPU 加速、分屏与块内检索
@@ -80,7 +80,7 @@
 完整原生支持 Windows 10 / 11（x64 & ARM64）DirectX GPU 渲染与 Fluent 标题栏，兼容 PowerShell、Git Bash 与 WSL；支持左右/上下自由分屏、`Ctrl+F` 块内高亮筛选与多窗格「同时发送」同步运维。
 
 <div align="center">
-  <img src="docs/media/windows-split.png" alt="Tact Windows 11 原生分屏、块状输出与块内搜索高亮" width="100%">
+  <img src="https://cdn.jsdelivr.net/gh/lighting0623/tact-terminal@54e72f8/docs/media/windows-split.png" alt="Tact Windows 11 原生分屏、块状输出与块内搜索高亮" width="100%">
 </div>
 
 ---
@@ -179,4 +179,4 @@ git tag v1.0.2 && git push origin v1.0.2
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源，欢迎 Star、Issue 与 Pull Request。
+本项目基于 Rust 与 [GPUI](https://github.com/zed-industries/zed)（Apache-2.0）从零独立实现，在块状终端交互理念上受现代终端启发，不含任何第三方 AGPL / GPL 源码，基于 [MIT License](LICENSE) 开源。欢迎 Star、Issue 与 Pull Request。
