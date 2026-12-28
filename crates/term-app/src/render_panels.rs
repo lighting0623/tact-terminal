@@ -523,12 +523,21 @@ impl WorkspaceView {
     }
 
     pub(crate) fn render_more_btn(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active_tunnels = self.shared.tunnel_daemon.active_rule_count();
+        let reconnecting = self.shared.tunnel_daemon.reconnecting_host_count();
+        let tip = if self.tools_menu_open {
+            String::new()
+        } else if active_tunnels > 0 {
+            format!("更多（已常驻 {active_tunnels} 条 SSH 隧道）")
+        } else {
+            "更多".to_string()
+        };
         titlebar_icon_btn(
             self.theme,
             "tools-menu-btn",
             Icons::MORE,
             // Not on top of the menu.
-            if self.tools_menu_open { "" } else { "更多" },
+            tip,
             self.tools_menu_open,
             cx.listener(|this, _, _, cx| {
                 this.space_popover_open = false;
@@ -539,6 +548,14 @@ impl WorkspaceView {
                 cx.notify();
             }),
         )
+        .relative()
+        .when(active_tunnels > 0 && !self.tools_menu_open, |el| {
+            el.child(corner_dot(if reconnecting > 0 {
+                self.theme.accent_yellow
+            } else {
+                self.theme.accent_green
+            }))
+        })
     }
 
     pub(crate) fn render_settings_btn(&self, cx: &mut Context<Self>) -> Stateful<Div> {

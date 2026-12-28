@@ -573,6 +573,14 @@ impl PersistentTunnelDaemon {
         Some((state, reconnects, secs))
     }
 
+    /// Returns the cached [`SshHostProfile`] for an active host group, including ad-hoc
+    /// quick-connect or `~/.ssh/config` hosts that are not stored in `saved_hosts`.
+    pub fn host_profile(&self, host_id: &str) -> Option<SshHostProfile> {
+        let hosts = self.hosts.read();
+        let group = hosts.get(host_id)?;
+        Some(group.profile.read().clone())
+    }
+
     pub fn snapshots(&self) -> Vec<DaemonTunnelSnapshot> {
         let hosts: Vec<Arc<HostTunnelGroup>> = self.hosts.read().values().cloned().collect();
         let mut out = Vec::new();

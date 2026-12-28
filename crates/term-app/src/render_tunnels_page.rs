@@ -5,7 +5,7 @@
 //! leaves every persistent `-L` / `-R` / `-D SOCKS5` tunnel running with TCP + SSH dual-layer
 //! keepalives and infinite exponential-backoff auto-reconnect.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::{ClipboardItem, Context, Div, FontWeight, IntoElement, MouseButton, div, prelude::*, px};
 use term_ssh::{
@@ -28,8 +28,21 @@ impl WorkspaceView {
         self.tools_menu_open = false;
         self.tunnel_center.notice = None;
         if let Some(hid) = preselect_host_id {
+            let has_rules = self
+                .shared
+                .tunnel_daemon
+                .snapshots()
+                .iter()
+                .any(|s| s.host_id == hid)
+                || self
+                    .host_store
+                    .read()
+                    .all_hosts()
+                    .into_iter()
+                    .any(|h| h.id == hid && !h.port_forwards.is_empty());
             self.tunnel_center.host_id = Some(hid);
-            self.tunnel_center.creating = true;
+            // Only expand the creation form automatically when this host has no tunnels yet.
+            self.tunnel_center.creating = !has_rules;
         } else if self.tunnel_center.host_id.is_none() {
             self.tunnel_center.host_id = self
                 .host_store
@@ -89,13 +102,22 @@ impl WorkspaceView {
         let ui_tx = self.ui_tx.clone();
 
         if is_active {
-            // Turning off persistent mode also clears auto-boot `keep_alive` if saved on the host.
+            // Turning off persistent mode also clears auto-boot `keep_alive` on the latest saved
+            // host record (never clobbering newer rules with a stale tab profile clone).
             if !host.from_ssh_config {
-                let mut updated = host.clone();
-                if let Some(r) = updated.port_forwards.iter_mut().find(|r| r.id == rule.id) {
-                    r.keep_alive = false;
+                let maybe_saved = self
+                    .host_store
+                    .read()
+                    .saved_hosts()
+                    .iter()
+                    .find(|h| h.id == host.id)
+                    .cloned();
+                if let Some(mut updated) = maybe_saved {
+                    if let Some(r) = updated.port_forwards.iter_mut().find(|r| r.id == rule.id) {
+                        r.keep_alive = false;
+                    }
+                    let _ = self.host_store.write().upsert(updated);
                 }
-                let _ = self.host_store.write().upsert(updated);
             }
             let hid = host.id.clone();
             let rid = rule.id.clone();
@@ -111,16 +133,25 @@ impl WorkspaceView {
             return;
         }
 
-        // Persist `keep_alive = true` on saved hosts so restarts remember it when desired.
+        // Persist `keep_alive = true` onto the latest saved host record if this host is managed in
+        // `saved_hosts`, preserving all other saved tunnels on the same host.
         rule.keep_alive = true;
         if !host.from_ssh_config {
-            let mut updated = host.clone();
-            if let Some(existing) = updated.port_forwards.iter_mut().find(|r| r.id == rule.id) {
-                existing.keep_alive = true;
-            } else {
-                updated.port_forwards.push(rule.clone());
+            let maybe_saved = self
+                .host_store
+                .read()
+                .saved_hosts()
+                .iter()
+                .find(|h| h.id == host.id)
+                .cloned();
+            if let Some(mut updated) = maybe_saved {
+                if let Some(existing) = updated.port_forwards.iter_mut().find(|r| r.id == rule.id) {
+                    existing.keep_alive = true;
+                } else {
+                    updated.port_forwards.push(rule.clone());
+                }
+                let _ = self.host_store.write().upsert(updated);
             }
-            let _ = self.host_store.write().upsert(updated.clone());
         }
 
         // Free any tab-scoped listener holding the exact same rule id before daemon binds the port.
@@ -366,27 +397,27 @@ impl WorkspaceView {
             snap_by_key.insert((snap.host_id.clone(), snap.rule.id.clone()), snap.clone());
         }
 
-        let all_ssh_hosts: Vec<SshHostProfile> = self
-            .host_store
-            .read()
-            .all_hosts()
-            .into_iter()
-            .filter(|h| h.protocol == HostProtocol::Ssh)
-            .collect();
+        let (all_ssh_hosts, saved_host_ids) = {
+            let store = self.host_store.read();
+            let saved_ids: HashSet<String> = store
+                .saved_hosts()
+                .iter()
+                .map(|h| h.id.clone())
+                .collect();
+            let ssh_hosts: Vec<SshHostProfile> = store
+                .all_hosts()
+                .into_iter()
+                .filter(|h| h.protocol == HostProtocol::Ssh)
+                .collect();
+            (ssh_hosts, saved_ids)
+        };
 
-        // Collect hosts that either have saved port_forwards or active ad-hoc daemon rules.
-        let mut host_blocks: Vec<(SshHostProfile, Vec<PortForwardRule>)> = Vec::new();
-        for host in &all_ssh_hosts {
-            let mut rules = host.port_forwards.clone();
-            for snap in snapshots.iter().filter(|s| s.host_id == host.id) {
-                if !rules.iter().any(|r| r.id == snap.rule.id) {
-                    rules.push(snap.rule.clone());
-                }
-            }
-            if !rules.is_empty() {
-                host_blocks.push((host.clone(), rules));
-            }
-        }
+        // Collect all saved-host tunnel groups PLUS any active daemon tunnels whose host is
+        // ad-hoc (quick-connect / `ssh user@host`), shadowed `~/.ssh/config`, or removed from the
+        // host store so active persistent tunnels are never hidden behind the empty state.
+        let host_blocks = collect_tunnel_host_blocks(&all_ssh_hosts, &snapshots, |hid| {
+            daemon.host_profile(hid)
+        });
 
         let status_summary = match (active_rules, reconnecting_hosts) {
             (0, _) => "TCP + SSH 双层心跳保活 · 关窗口不断开 · 断线无限自动重连".to_string(),
@@ -515,7 +546,8 @@ impl WorkspaceView {
             .into_iter()
             .enumerate()
             .map(|(idx, (host, rules))| {
-                self.render_host_tunnel_card(idx, host, rules, &snap_by_key, cx)
+                let is_saved_host = saved_host_ids.contains(&host.id);
+                self.render_host_tunnel_card(idx, host, is_saved_host, rules, &snap_by_key, cx)
             })
             .collect::<Vec<_>>();
 
@@ -810,6 +842,7 @@ impl WorkspaceView {
         &self,
         host_idx: usize,
         host: SshHostProfile,
+        is_saved_host: bool,
         rules: Vec<PortForwardRule>,
         snap_by_key: &BTreeMap<(String, String), DaemonTunnelSnapshot>,
         cx: &mut Context<Self>,
@@ -855,7 +888,14 @@ impl WorkspaceView {
 
         let host_for_add = host.id.clone();
         let host_for_edit = host.clone();
-        let is_own_host = !host.from_ssh_config;
+        let is_own_host = is_saved_host && !host.from_ssh_config;
+        let source_badge = if host.from_ssh_config {
+            Some("~/.ssh/config")
+        } else if !is_saved_host {
+            Some("临时会话")
+        } else {
+            None
+        };
 
         let rows = rules
             .into_iter()
@@ -994,21 +1034,25 @@ impl WorkspaceView {
                                         );
                                     }),
                                 ))
-                                .child(ui::icon_btn(
-                                    theme,
-                                    format!("tc-del-{uid}"),
-                                    Icons::TRASH,
-                                    "删除此隧道规则",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.delete_persistent_tunnel_rule(
-                                            host_del.clone(),
-                                            rule_del.clone(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
                             })
+                            .child(ui::icon_btn(
+                                theme,
+                                format!("tc-del-{uid}"),
+                                Icons::TRASH,
+                                if is_own_host {
+                                    "删除此隧道规则"
+                                } else {
+                                    "停止并移除此常驻隧道"
+                                },
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.delete_persistent_tunnel_rule(
+                                        host_del.clone(),
+                                        rule_del.clone(),
+                                        cx,
+                                    );
+                                }),
+                            ))
                             .child(ui::toggle_switch(
                                 theme,
                                 format!("tc-switch-{uid}"),
@@ -1057,6 +1101,13 @@ impl WorkspaceView {
                                     .text_color(theme.text_muted)
                                     .child(host.display_address()),
                             )
+                            .when_some(source_badge, |el, badge| {
+                                el.child(
+                                    ui::tag(badge, theme.surface_elevated, theme.text_muted)
+                                        .text_size(px(10.5))
+                                        .px(px(6.0)),
+                                )
+                            })
                             .when_some(host.bastion_mode.short_badge(), |el, b| {
                                 el.child(
                                     ui::tag(b, theme.surface_elevated, theme.text_secondary)
@@ -1080,16 +1131,18 @@ impl WorkspaceView {
                                     .text_color(badge_fg)
                                     .child(badge_text),
                             )
-                            .child(ui::row_action(
-                                theme,
-                                format!("tc-host-add-{host_idx}"),
-                                "+ 添加隧道",
-                                cx.listener(move |this, _, _, cx| {
-                                    this.tunnel_center.host_id = Some(host_for_add.clone());
-                                    this.tunnel_center.creating = true;
-                                    cx.notify();
-                                }),
-                            ))
+                            .when(is_saved_host || host.from_ssh_config, |el| {
+                                el.child(ui::row_action(
+                                    theme,
+                                    format!("tc-host-add-{host_idx}"),
+                                    "+ 添加隧道",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.tunnel_center.host_id = Some(host_for_add.clone());
+                                        this.tunnel_center.creating = true;
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .when(is_own_host, |el| {
                                 el.child(ui::row_action(
                                     theme,
@@ -1106,6 +1159,70 @@ impl WorkspaceView {
     }
 }
 
+fn collect_tunnel_host_blocks(
+    all_ssh_hosts: &[SshHostProfile],
+    snapshots: &[DaemonTunnelSnapshot],
+    daemon_profile: impl Fn(&str) -> Option<SshHostProfile>,
+) -> Vec<(SshHostProfile, Vec<PortForwardRule>)> {
+    let mut host_blocks: Vec<(SshHostProfile, Vec<PortForwardRule>)> = Vec::new();
+    let mut seen_host_ids: HashSet<String> = HashSet::new();
+
+    for host in all_ssh_hosts {
+        let mut rules = host.port_forwards.clone();
+        for snap in snapshots.iter().filter(|s| s.host_id == host.id) {
+            if !rules.iter().any(|r| r.id == snap.rule.id) {
+                rules.push(snap.rule.clone());
+            }
+        }
+        if !rules.is_empty() {
+            seen_host_ids.insert(host.id.clone());
+            host_blocks.push((host.clone(), rules));
+        }
+    }
+
+    // Any active daemon rules whose host is not in `all_ssh_hosts` (for example ad-hoc
+    // `ssh user@host` / quick-connect sessions, shadowed `~/.ssh/config` aliases, or deleted
+    // hosts) still appear under their own host card so the Tunnels page never hides live rules.
+    let mut orphan_groups: BTreeMap<String, Vec<&DaemonTunnelSnapshot>> = BTreeMap::new();
+    for snap in snapshots {
+        if !seen_host_ids.contains(&snap.host_id) {
+            orphan_groups
+                .entry(snap.host_id.clone())
+                .or_default()
+                .push(snap);
+        }
+    }
+    for (host_id, snaps) in orphan_groups {
+        let host = daemon_profile(&host_id).unwrap_or_else(|| {
+            let first = snaps[0];
+            let (user, host_port) = first
+                .host_addr
+                .split_once('@')
+                .unwrap_or(("root", first.host_addr.as_str()));
+            let (addr, port) = host_port
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port)))
+                .unwrap_or((host_port, 22));
+            let mut profile = SshHostProfile::new(first.host_name.clone(), addr, user);
+            profile.id = host_id.clone();
+            profile.port = port;
+            profile.keepalive_secs = first.keepalive_secs;
+            profile
+        });
+        let mut rules = Vec::with_capacity(snaps.len());
+        for snap in snaps {
+            if !rules.iter().any(|r: &PortForwardRule| r.id == snap.rule.id) {
+                rules.push(snap.rule.clone());
+            }
+        }
+        if !rules.is_empty() {
+            host_blocks.push((host, rules));
+        }
+    }
+
+    host_blocks
+}
+
 fn format_uptime_short(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}秒")
@@ -1115,5 +1232,72 @@ fn format_uptime_short(secs: u64) -> String {
         format!("{}小时{}分", secs / 3600, (secs % 3600) / 60)
     } else {
         format!("{}天{}小时", secs / 86_400, (secs % 86_400) / 3600)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_daemon_tunnels_on_unsaved_or_shadowed_hosts_are_still_listed() {
+        let saved = SshHostProfile::new("prod-api", "192.0.2.10", "ops");
+        let adhoc_id = "quick-adhoc-host-1".to_string();
+        let mut adhoc_profile = SshHostProfile::new("jump-temp", "198.51.100.14", "dev");
+        adhoc_profile.id = adhoc_id.clone();
+        adhoc_profile.port = 2222;
+
+        let r1 = PortForwardRule::new_local("mysql", 13306, "127.0.0.1", 3306);
+        let r2 = PortForwardRule::new_local("redis", 16379, "127.0.0.1", 6379);
+        let make_snap = |rule: PortForwardRule| DaemonTunnelSnapshot {
+            host_id: adhoc_id.clone(),
+            host_name: adhoc_profile.name.clone(),
+            host_addr: adhoc_profile.display_address(),
+            keepalive_secs: 20,
+            conn_state: DaemonConnState::Connected,
+            reconnect_count: 0,
+            connected_secs: Some(42),
+            rule,
+            active_conns: 1,
+            bytes_tx: 1024,
+            bytes_rx: 2048,
+            error: None,
+        };
+        let snaps = vec![make_snap(r1.clone()), make_snap(r2.clone())];
+
+        let blocks = collect_tunnel_host_blocks(&[saved], &snaps, |hid| {
+            (hid == adhoc_id).then(|| adhoc_profile.clone())
+        });
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].0.id, adhoc_id);
+        assert_eq!(blocks[0].0.name, "jump-temp");
+        assert_eq!(blocks[0].1.len(), 2);
+        assert_eq!(blocks[0].1[0].bind_port, 13306);
+        assert_eq!(blocks[0].1[1].bind_port, 16379);
+    }
+
+    #[test]
+    fn orphan_daemon_tunnel_reconstructs_host_when_daemon_profile_unavailable() {
+        let rule = PortForwardRule::new_local("web", 18080, "127.0.0.1", 8080);
+        let snap = DaemonTunnelSnapshot {
+            host_id: "gone-host".into(),
+            host_name: "staging".into(),
+            host_addr: "ubuntu@203.0.113.8:2200".into(),
+            keepalive_secs: 15,
+            conn_state: DaemonConnState::Connected,
+            reconnect_count: 0,
+            connected_secs: Some(5),
+            rule,
+            active_conns: 0,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            error: None,
+        };
+        let blocks = collect_tunnel_host_blocks(&[], &[snap], |_| None);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].0.user, "ubuntu");
+        assert_eq!(blocks[0].0.host, "203.0.113.8");
+        assert_eq!(blocks[0].0.port, 2200);
+        assert_eq!(blocks[0].1.len(), 1);
     }
 }

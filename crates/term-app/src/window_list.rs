@@ -158,6 +158,76 @@ impl WorkspaceView {
             .collect::<Vec<_>>();
         let on_terminal = self.page == WorkspacePage::Terminal;
         let picture = self.picture_in_sidebar().filter(|_| on_terminal);
+        let active_tunnels = self.shared.tunnel_daemon.active_rule_count();
+        let reconnecting_tunnels = self.shared.tunnel_daemon.reconnecting_host_count();
+        let tunnels_bar = (active_tunnels > 0).then(|| {
+            let dot_color = if reconnecting_tunnels > 0 {
+                theme.accent_yellow
+            } else {
+                theme.accent_green
+            };
+            let status_label = if reconnecting_tunnels > 0 {
+                format!("{active_tunnels} 条 · 重连中")
+            } else {
+                format!("{active_tunnels} 条保活中")
+            };
+            let is_open = self.page == WorkspacePage::Tunnels;
+            div()
+                .flex_shrink_0()
+                .px(px(PADDING))
+                .py(px(7.0))
+                .border_t_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .id("sidebar-active-tunnels-btn")
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(if is_open {
+                            theme.chosen_bg
+                        } else {
+                            theme.surface_elevated
+                        })
+                        .border_1()
+                        .border_color(if is_open {
+                            theme.accent_warp.opacity(0.65)
+                        } else {
+                            theme.border_subtle
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_tunnels_page(None, cx);
+                            }),
+                        )
+                        .child(ui::dot(6.5, dot_color))
+                        .child(icon(Icons::LINK, px(12.5), theme.text_secondary))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child("SSH 常驻隧道"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(dot_color)
+                                .child(status_label),
+                        ),
+                )
+        });
 
         div()
             .relative()
@@ -196,6 +266,7 @@ impl WorkspaceView {
                         el.child(self.render_hosts_below(cx))
                     }),
             )
+            .children(tunnels_bar)
             .children(picture.map(|picture| {
                 div()
                     .flex_shrink_0()
