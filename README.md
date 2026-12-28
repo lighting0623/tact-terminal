@@ -105,7 +105,7 @@
 
 | 操作系统 | 芯片架构 | 安装包 |
 | :--- | :--- | :--- |
-| **macOS 12+** | Apple Silicon (`M1` / `M2` / `M3` / `M4`) | [`Tact-latest-arm64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **macOS 12+** | Apple Silicon (`M 系列` / `arm64`) | [`Tact-latest-arm64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
 | **macOS 12+** | Intel (`x86_64`) | [`Tact-latest-amd64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
 | **Windows 10 / 11** | 64 位 (`amd64` / `x64`) | [`Tact-latest-amd64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
 | **Windows 11** | ARM64 (`aarch64`) | [`Tact-latest-arm64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
