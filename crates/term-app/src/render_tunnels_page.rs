@@ -1300,4 +1300,60 @@ mod tests {
         assert_eq!(blocks[0].0.port, 2200);
         assert_eq!(blocks[0].1.len(), 1);
     }
+
+    #[test]
+    fn real_persistent_daemon_with_two_adhoc_tunnels_is_never_empty() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let daemon = term_ssh::PersistentTunnelDaemon::new(rt.handle().clone());
+        let mut adhoc = SshHostProfile::new("adhoc-node", "127.0.0.1", "ops");
+        adhoc.id = "adhoc-e2e-1".into();
+        adhoc.port = 1; // unreachable SSH port; local bind still succeeds immediately
+
+        // Pick two free ephemeral local ports so the test never collides with local services.
+        let p1 = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("free port 1")
+            .local_addr()
+            .unwrap()
+            .port();
+        let p2 = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("free port 2")
+            .local_addr()
+            .unwrap()
+            .port();
+        let r1 = PortForwardRule::new_local("mysql-prod", p1, "127.0.0.1", 3306);
+        let r2 = PortForwardRule::new_local("redis-prod", p2, "127.0.0.1", 6379);
+        let store = term_ssh::SshHostStore::load(
+            std::env::temp_dir().join("tact_empty_tunnel_e2e_hosts.toml"),
+            None,
+        );
+
+        rt.block_on(async {
+            daemon
+                .start_rule(adhoc.clone(), r1.clone(), None, false, None, store.clone())
+                .await
+                .expect("start r1");
+            daemon
+                .start_rule(adhoc.clone(), r2.clone(), None, false, None, store.clone())
+                .await
+                .expect("start r2");
+
+            assert_eq!(daemon.active_rule_count(), 2);
+            assert_eq!(daemon.active_host_count(), 1);
+            let snaps = daemon.snapshots();
+            assert_eq!(snaps.len(), 2);
+
+            // Empty host_store (the exact failure case from the user's screenshot!)
+            let blocks = collect_tunnel_host_blocks(&[], &snaps, |hid| daemon.host_profile(hid));
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].0.id, "adhoc-e2e-1");
+            assert_eq!(blocks[0].0.name, "adhoc-node");
+            assert_eq!(blocks[0].1.len(), 2);
+
+            daemon.stop_host("adhoc-e2e-1").await;
+            assert_eq!(daemon.active_rule_count(), 0);
+        });
+    }
 }

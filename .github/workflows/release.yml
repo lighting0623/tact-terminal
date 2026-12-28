@@ -58,15 +58,17 @@ jobs:
 
   build-windows:
     name: Windows (${{ matrix.arch }})
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
             target: x86_64-pc-windows-msvc
+            runner: windows-latest
           - arch: arm64
             target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -97,6 +99,17 @@ jobs:
           $arch = "${{ matrix.arch }}"
           $bin = "target\${{ matrix.target }}\release\tact.exe"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+              $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+            } elseif (Test-Path "C:\Program Files\NSIS\makensis.exe") {
+              $env:PATH = "C:\Program Files\NSIS;$env:PATH"
+            } else {
+              choco install nsis -y --no-progress
+              $env:PATH = "C:\Program Files (x86)\NSIS;C:\Program Files\NSIS;$env:PATH"
+            }
+          }
 
           makensis /INPUTCHARSET UTF8 "/DAPP_VERSION=$ver" "/DARCH=$arch" "/DBIN_PATH=..\$bin" "scripts\installer.nsi"
           $setup = "dist\Tact-$ver-windows-$arch-setup.exe"
@@ -129,15 +142,24 @@ jobs:
       - name: Generate latest.json & SHA256SUMS.txt
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
-          TACT_DIST_DIR="release-assets" \
-          ./scripts/publish_github.sh "$VER" --stage-only \
-            release-assets/Tact-*.dmg release-assets/Tact-*.exe
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > /tmp/release_notes.txt || true
+          if [[ -s /tmp/release_notes.txt ]]; then
+            TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
+            TACT_DIST_DIR="release-assets" \
+            ./scripts/publish_github.sh "$VER" --stage-only --notes-file /tmp/release_notes.txt \
+              release-assets/Tact-*.dmg release-assets/Tact-*.exe
+          else
+            TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
+            TACT_DIST_DIR="release-assets" \
+            ./scripts/publish_github.sh "$VER" --stage-only \
+              release-assets/Tact-*.dmg release-assets/Tact-*.exe
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: "Tact ${{ github.ref_name }}"
+          body_path: /tmp/release_notes.txt
           generate_release_notes: true
           make_latest: true
           files: |
