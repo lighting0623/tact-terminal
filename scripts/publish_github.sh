@@ -3,7 +3,7 @@
 # Designed for both human operators and AI agents / CI scripts — zero `gh` CLI required!
 #
 # Features:
-#   - Auto-detects macOS arm64/amd64 (.dmg) and Windows amd64/arm64 (.exe) from filenames
+#   - Auto-detects macOS arm64/x64 (.dmg) and Windows x64/arm64 (.exe) from filenames
 #   - Computes SHA-256 & sizes, writes SHA256SUMS.txt and per-platform-aware latest.json
 #   - Preserves other OS channels from the previous latest.json when doing single-OS releases
 #     (e.g., publishing macOS v1.0.1 keeps Windows cleanly on v1.0.0 without breaking Windows clients)
@@ -13,7 +13,7 @@
 #   # Full or partial release via GitHub Personal Access Token (Contents: Read & write):
 #   GITHUB_TOKEN="ghp_xxx" ./scripts/publish_github.sh 1.0.1 \
 #     --notes "- 新增功能说明\n- 修复问题描述" \
-#     dist/Tact-1.0.1-arm64.dmg dist/Tact-1.0.1-amd64.dmg
+#     dist/Tact-1.0.1-arm64.dmg dist/Tact-1.0.1-x64.dmg
 #
 #   # Generate latest.json + SHA256SUMS.txt in dist/ without uploading (for manual GitHub Web upload):
 #   ./scripts/publish_github.sh 1.0.0 --stage-only --notes "- Tact v1.0.0 首个正式版本"
@@ -51,8 +51,8 @@ done
 if [[ ${#FILES[@]} -eq 0 ]]; then
   for cand in \
     "$DIST_DIR/Tact-${VERSION}-arm64.dmg" \
-    "$DIST_DIR/Tact-${VERSION}-amd64.dmg" \
-    "$DIST_DIR/Tact-${VERSION}-amd64-setup.exe" \
+    "$DIST_DIR/Tact-${VERSION}-x64.dmg" \
+    "$DIST_DIR/Tact-${VERSION}-x64-setup.exe" \
     "$DIST_DIR/Tact-${VERSION}-arm64-setup.exe"; do
     [[ -f "$cand" ]] && FILES+=("$cand")
   done

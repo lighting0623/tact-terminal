@@ -106,9 +106,9 @@
 | 操作系统 | 芯片架构 | 安装包 |
 | :--- | :--- | :--- |
 | **macOS 12+** | Apple Silicon (`M 系列` / `arm64`) | [`Tact-latest-arm64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
-| **macOS 12+** | Intel (`x86_64`) | [`Tact-latest-amd64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
-| **Windows 10 / 11** | 64 位 (`amd64` / `x64`) | [`Tact-latest-amd64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
-| **Windows 11** | ARM64 (`aarch64`) | [`Tact-latest-arm64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **macOS 12+** | Intel (`x64` / `x86_64`) | [`Tact-latest-x64.dmg`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **Windows 10 / 11** | 64 位 (`x64` / `x86_64`) | [`Tact-latest-x64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
+| **Windows 11** | ARM64 (`arm64`) | [`Tact-latest-arm64-setup.exe`](https://github.com/lighting0623/tact-terminal/releases/latest) |
 
 > **自动更新**：每个发行版本均随附 `SHA256SUMS.txt` 与 `latest.json`。打开客户端「偏好设置 → 关于与更新」即可按本机平台与架构自动检测新版，下载后严格校验 SHA-256 并一键覆盖重启升级。
 
@@ -169,7 +169,7 @@ cargo run --release --bin tact
 ```bash
 # 本地构建 macOS Apple Silicon / Intel DMG 安装包
 ./scripts/package_dmg.sh arm64
-./scripts/package_dmg.sh amd64
+./scripts/package_dmg.sh x64
 
 # 推送 v* Tag 自动触发 GitHub Actions 构建四架构安装包并发布 Release
 git tag v1.0.2 && git push origin v1.0.2

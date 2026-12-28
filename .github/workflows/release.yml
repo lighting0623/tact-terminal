@@ -27,7 +27,7 @@ jobs:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
-          - arch: amd64
+          - arch: x64
             target: x86_64-apple-darwin
     steps:
       - name: Checkout repository
@@ -63,7 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: amd64
+          - arch: x64
             target: x86_64-pc-windows-msvc
           - arch: arm64
             target: aarch64-pc-windows-msvc
@@ -79,8 +79,8 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests (amd64 native)
-        if: matrix.arch == 'amd64'
+      - name: Run unit tests (x64 native)
+        if: matrix.arch == 'x64'
         run: cargo test --workspace
 
       - name: Build Windows Release binary

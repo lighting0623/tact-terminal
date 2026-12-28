@@ -242,8 +242,8 @@ pub fn current_platform_key() -> &'static str {
 pub fn current_platform_label() -> &'static str {
     match current_platform_key() {
         "darwin-aarch64" => "macOS Apple Silicon (arm64)",
-        "darwin-x86_64" => "macOS Intel (amd64)",
-        "windows-x86_64" => "Windows x64 (amd64)",
+        "darwin-x86_64" => "macOS Intel (x64)",
+        "windows-x86_64" => "Windows x64 (x86_64)",
         "windows-aarch64" => "Windows ARM64 (arm64)",
         _ => std::env::consts::OS,
     }

@@ -17,13 +17,13 @@ case "$ARCH" in
     TARGET="aarch64-apple-darwin"
     EXPECTED_LIPO="arm64"
     ;;
-  amd64|x64|x86_64)
-    ARCH="amd64"
+  x64|x86_64|amd64)
+    ARCH="x64"
     TARGET="x86_64-apple-darwin"
     EXPECTED_LIPO="x86_64"
     ;;
   *)
-    echo "Usage: $0 [arm64|amd64]" >&2
+    echo "Usage: $0 [arm64|x64]" >&2
     exit 1
     ;;
 esac

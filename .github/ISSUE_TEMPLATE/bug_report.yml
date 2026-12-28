@@ -15,8 +15,8 @@ body:
       label: 操作系统与芯片架构
       options:
         - macOS (Apple Silicon / arm64)
-        - macOS (Intel / amd64)
-        - Windows 10 / 11 (x64 / amd64)
+        - macOS (Intel / x64)
+        - Windows 10 / 11 (x64)
         - Windows 11 (ARM64)
     validations:
       required: true
