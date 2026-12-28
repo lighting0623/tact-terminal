@@ -144,6 +144,7 @@ jobs:
       - name: Generate latest.json & SHA256SUMS.txt
         run: |
           VER="${GITHUB_REF_NAME#v}"
+          git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > /tmp/release_notes.txt || true
           if [[ -s /tmp/release_notes.txt ]]; then
             TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
