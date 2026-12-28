@@ -1,0 +1,96 @@
+name: Sync Release Notes
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "CHANGELOG.md"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to Cargo.toml version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  sync-notes:
+    name: Sync Release Notes & latest.json (15s)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Update GitHub Release body and latest.json notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VER="${INPUT_VERSION#v}"
+          if [[ -z "$VER" ]]; then
+            VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          TAG="v${VER}"
+          python3 - "$GITHUB_REPOSITORY" "$VER" "$TAG" <<'PY'
+          import json, os, re, sys, urllib.error, urllib.request
+          repo, ver, tag = sys.argv[1:4]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^##\s+v?{re.escape(ver)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              print(f"No CHANGELOG.md section found for {tag}; skipping.")
+              sys.exit(0)
+          notes = m.group(1).strip()
+          token = os.environ["GH_TOKEN"]
+          hdrs = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "TactSyncNotes/1.0",
+          }
+          try:
+              rel = json.loads(urllib.request.urlopen(urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs
+              )).read())
+          except urllib.error.HTTPError as e:
+              if e.code == 404:
+                  print(f"Release {tag} not published yet; skipping notes sync.")
+                  sys.exit(0)
+              raise
+          body = (
+              f"{notes}\n\n"
+              f"### 下载说明\n"
+              f"- **macOS**：Apple Silicon 选 `Tact-{ver}-macos-arm64.dmg`，Intel Mac 选 `Tact-{ver}-macos-x64.dmg`\n"
+              f"- **Windows**：常见 64 位选 `Tact-{ver}-windows-x64-setup.exe`，ARM64 设备选 `Tact-{ver}-windows-arm64-setup.exe`\n"
+              f"- 完整校验值见 `SHA256SUMS.txt`；已安装旧版本可直接通过应用内「检查更新」一键升级。"
+          )
+          urllib.request.urlopen(urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+              data=json.dumps({"name": f"Tact {tag}", "body": body}).encode(),
+              headers={**hdrs, "Content-Type": "application/json"},
+              method="PATCH",
+          )).read()
+          asset = next((a for a in rel["assets"] if a["name"] == "latest.json"), None)
+          if asset:
+              manifest = json.loads(urllib.request.urlopen(urllib.request.Request(
+                  asset["browser_download_url"], headers={"User-Agent": "TactSyncNotes/1.0"}
+              )).read())
+              manifest["notes"] = notes
+              for p in manifest.get("platforms", {}).values():
+                  if isinstance(p, dict):
+                      p["notes"] = notes
+              urllib.request.urlopen(urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/assets/{asset['id']}",
+                  headers=hdrs, method="DELETE"
+              )).read()
+              up_base = rel["upload_url"].split("{", 1)[0]
+              payload = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
+              urllib.request.urlopen(urllib.request.Request(
+                  f"{up_base}?name=latest.json",
+                  data=payload,
+                  headers={**hdrs, "Content-Type": "application/json", "Content-Length": str(len(payload))},
+                  method="POST",
+              )).read()
+          print(f"Successfully synced Release body & latest.json for {tag}!")
+          PY
