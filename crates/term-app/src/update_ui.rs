@@ -319,15 +319,15 @@ impl WorkspaceView {
                 )
                 .child(
                     div()
+                        .max_h(px(220.0))
+                        .id("settings-update-notes-scroll")
+                        .overflow_y_scroll()
                         .p_3()
                         .rounded(ui::CONTROL_RADIUS)
                         .bg(theme.app_bg)
                         .border_1()
                         .border_color(theme.border_subtle)
-                        .text_size(px(12.0))
-                        .line_height(px(19.0))
-                        .text_color(theme.text_primary)
-                        .child(notes_text),
+                        .child(render_release_notes(theme, &notes_text)),
                 )
                 .children(progress_block)
                 .child(
@@ -647,7 +647,7 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .max_h(px(220.0))
+                    .max_h(px(240.0))
                     .id("update-notes-scroll")
                     .overflow_y_scroll()
                     .p_3()
@@ -655,10 +655,7 @@ impl WorkspaceView {
                     .bg(theme.app_bg)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .text_size(px(12.5))
-                    .line_height(px(20.0))
-                    .text_color(theme.text_primary)
-                    .child(notes_text),
+                    .child(render_release_notes(theme, &notes_text)),
             )
             .children(progress)
             .when_some(st.error.clone(), |el, err| {
@@ -701,5 +698,177 @@ impl WorkspaceView {
                         }),
                     )),
             )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReleaseNoteRow {
+    Heading(String),
+    Bullet {
+        title: Option<String>,
+        body: String,
+    },
+    Paragraph(String),
+}
+
+fn clean_inline_markdown(raw: &str) -> String {
+    raw.replace("**", "").replace('`', "").trim().to_string()
+}
+
+fn parse_release_notes(raw: &str) -> Vec<ReleaseNoteRow> {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            let clean = clean_inline_markdown(heading);
+            if !clean.is_empty() {
+                rows.push(ReleaseNoteRow::Heading(clean));
+            }
+            continue;
+        }
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            let item = item.trim();
+            if let Some(rest) = item.strip_prefix("**")
+                && let Some((title, tail)) = rest.split_once("**")
+            {
+                let title = clean_inline_markdown(title);
+                let body = clean_inline_markdown(
+                    tail.trim_start_matches(['：', ':']).trim(),
+                );
+                if !title.is_empty() {
+                    rows.push(ReleaseNoteRow::Bullet {
+                        title: Some(title),
+                        body,
+                    });
+                    continue;
+                }
+            }
+            let body = clean_inline_markdown(item);
+            if !body.is_empty() {
+                rows.push(ReleaseNoteRow::Bullet { title: None, body });
+            }
+            continue;
+        }
+        let para = clean_inline_markdown(trimmed);
+        if !para.is_empty() {
+            rows.push(ReleaseNoteRow::Paragraph(para));
+        }
+    }
+    rows
+}
+
+fn render_release_notes(theme: crate::theme::Theme, raw: &str) -> Div {
+    let rows = parse_release_notes(raw);
+    let mut list = div().flex().flex_col().gap_2();
+    for (idx, row) in rows.into_iter().enumerate() {
+        match row {
+            ReleaseNoteRow::Heading(title) => {
+                list = list.child(
+                    div()
+                        .when(idx > 0, |d| d.pt_1())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(title),
+                );
+            }
+            ReleaseNoteRow::Bullet { title, body } => {
+                let mut content = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0));
+                if let Some(title) = title {
+                    content = content.child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(px(18.0))
+                            .text_color(theme.text_primary)
+                            .child(title),
+                    );
+                    if !body.is_empty() {
+                        content = content.child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(18.0))
+                                .text_color(theme.text_secondary)
+                                .child(body),
+                        );
+                    }
+                } else {
+                    content = content.child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(19.0))
+                            .text_color(theme.text_primary)
+                            .child(body),
+                    );
+                }
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .mt(px(6.5))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme.accent_warp),
+                        )
+                        .child(content),
+                );
+            }
+            ReleaseNoteRow::Paragraph(text) => {
+                list = list.child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
+                        .text_color(theme.text_primary)
+                        .child(text),
+                );
+            }
+        }
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_markdown_release_notes_into_structured_rows() {
+        let md = "\
+### 本次更新
+- **修复 SSH 常驻隧道列表不显示问题**：补全 `~/.ssh/config` 主机回退展示
+- 精简自动更新界面
+普通说明文本";
+        let rows = parse_release_notes(md);
+        assert_eq!(
+            rows,
+            vec![
+                ReleaseNoteRow::Heading("本次更新".into()),
+                ReleaseNoteRow::Bullet {
+                    title: Some("修复 SSH 常驻隧道列表不显示问题".into()),
+                    body: "补全 ~/.ssh/config 主机回退展示".into(),
+                },
+                ReleaseNoteRow::Bullet {
+                    title: None,
+                    body: "精简自动更新界面".into(),
+                },
+                ReleaseNoteRow::Paragraph("普通说明文本".into()),
+            ]
+        );
     }
 }

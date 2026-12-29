@@ -63,12 +63,21 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
   exit 1
 fi
 
-python3 - "$REPO" "$VERSION" "$TAG" "$NOTES" "$MANDATORY" "$DIST_DIR" "$STAGE_ONLY" "${FILES[@]}" <<'PY'
-import datetime, hashlib, json, os, sys, urllib.error, urllib.parse, urllib.request
+python3 - "$REPO" "$VERSION" "$TAG" "$NOTES" "$MANDATORY" "$DIST_DIR" "$STAGE_ONLY" "$ROOT_DIR" "${FILES[@]}" <<'PY'
+import datetime, hashlib, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
-repo, version, tag, notes_raw, mandatory_s, dist_dir, stage_only_s = sys.argv[1:8]
-files = sys.argv[8:]
-notes = notes_raw.replace("\\n", "\n").strip() or f"Tact {tag} 正式版本。"
+repo, version, tag, notes_raw, mandatory_s, dist_dir, stage_only_s, root_dir = sys.argv[1:9]
+files = sys.argv[9:]
+notes = notes_raw.replace("\\n", "\n").strip()
+if not notes:
+    changelog = os.path.join(root_dir, "CHANGELOG.md")
+    if os.path.isfile(changelog):
+        text = open(changelog, encoding="utf-8").read()
+        m = re.search(rf"^##\s+v?{re.escape(version)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
+        if m and m.group(1).strip():
+            notes = m.group(1).strip()
+if not notes:
+    notes = f"Tact {tag} 正式版本。"
 mandatory = mandatory_s == "true"
 stage_only = stage_only_s == "true"
 pub_date = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -115,7 +124,10 @@ except Exception:
     pass
 
 platforms = dict(prev_platforms)
-sums_lines = []
+sums_map = {}
+for p_entry in prev_platforms.values():
+    if p_entry.get("version") == version and p_entry.get("sha256") and p_entry.get("url"):
+        sums_map[p_entry["url"].rsplit("/", 1)[-1]] = p_entry["sha256"]
 upload_paths = []
 
 for fpath in files:
@@ -138,9 +150,11 @@ for fpath in files:
         "size": size,
         "kind": kind,
     }
-    sums_lines.append(f"{sha}  {fname}")
+    sums_map[fname] = sha
     upload_paths.append(fpath)
     print(f"  + {plat:16s} {fname} ({size:,} bytes) sha256={sha[:16]}...")
+
+sums_lines = [f"{sha}  {fname}" for fname, sha in sorted(sums_map.items())]
 
 manifest = {
     "version": version,

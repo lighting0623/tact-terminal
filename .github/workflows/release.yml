@@ -7,12 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.2)"
+        description: "Release version (e.g. 1.0.3)"
         required: false
         default: ""
+      platforms:
+        description: "Which platforms to build ('auto' skips macOS if DMGs are already uploaded by --hybrid)"
+        type: choice
+        required: false
+        default: auto
+        options:
+          - auto
+          - all
+          - windows
+          - macos
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ inputs.platforms || 'auto' }}
   cancel-in-progress: true
 
 permissions:
@@ -22,8 +32,70 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Detect Platforms to Build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      build_macos: ${{ steps.plan.outputs.build_macos }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Decide macOS / Windows build plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'auto' }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VER="${INPUT_VERSION#v}"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          TAG="v${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          python3 - "$GITHUB_REPOSITORY" "$VER" "$TAG" "$INPUT_PLATFORMS" "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+          repo, ver, tag, mode, out_file = sys.argv[1:6]
+          build_macos = mode in ("auto", "all", "macos")
+          build_windows = mode in ("auto", "all", "windows")
+
+          if mode == "auto":
+              hdrs = {
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "TactReleasePlan/1.0",
+              }
+              try:
+                  rel = json.loads(urllib.request.urlopen(urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=hdrs
+                  ), timeout=15).read())
+                  names = {a["name"] for a in rel.get("assets", [])}
+                  if f"Tact-{ver}-macos-arm64.dmg" in names and f"Tact-{ver}-macos-x64.dmg" in names:
+                      print(f"macOS arm64 & x64 DMGs already exist on Release {tag} — skipping slow macOS runner!")
+                      build_macos = False
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      print(f"Notice: could not inspect release {tag} (HTTP {e.code}), building all platforms.")
+
+          with open(out_file, "a", encoding="utf-8") as f:
+              f.write(f"build_macos={'true' if build_macos else 'false'}\n")
+              f.write(f"build_windows={'true' if build_windows else 'false'}\n")
+          print(f"Plan for {tag}: build_macos={build_macos}, build_windows={build_windows}")
+          PY
+
   build-macos:
     name: macOS (arm64 + x64)
+    needs: [prepare]
+    if: needs.prepare.outputs.build_macos == 'true'
     # Single Apple Silicon runner builds both arm64 & x64 sequentially:
     # - Uses only 1 macOS concurrency slot (avoids queue contention)
     # - Reuses compiled host proc-macros & build scripts across both targets
@@ -44,6 +116,8 @@ jobs:
           shared-key: "release-macos-universal-v2"
 
       - name: Package macOS arm64 & x64 DMGs
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           ./scripts/package_dmg.sh arm64
           ./scripts/package_dmg.sh x64
@@ -58,6 +132,8 @@ jobs:
 
   build-windows:
     name: Windows (${{ matrix.arch }})
+    needs: [prepare]
+    if: needs.prepare.outputs.build_windows == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -84,19 +160,24 @@ jobs:
           cache-on-failure: true
           shared-key: "release-windows-${{ matrix.arch }}"
 
-      - name: Build Windows Release binary
-        run: cargo build --release --target ${{ matrix.target }} --bin tact
+      - name: Build Windows Release binary (lld-link accelerated when available)
+        shell: pwsh
+        run: |
+          $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            $lld = Get-Command lld-link -ErrorAction SilentlyContinue
+          }
+          if ($lld) {
+            Write-Host "Using fast linker: $($lld.Source)"
+            $env:RUSTFLAGS = "$($env:RUSTFLAGS) -C linker=lld-link"
+          }
+          cargo build --release --target ${{ matrix.target }} --bin tact
 
       - name: Package Windows NSIS Installer
         shell: pwsh
         run: |
-          $ver = "${{ inputs.version }}"
-          if (-not $ver) {
-            $tag = "${{ github.ref_name }}"
-            $ver = if ($tag -match '^v(.+)$') { $Matches[1] } else {
-              (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-            }
-          }
+          $ver = "${{ needs.prepare.outputs.version }}"
           $arch = "${{ matrix.arch }}"
           $bin = "target\${{ matrix.target }}\release\tact.exe"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
@@ -127,22 +208,29 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, build-windows]
+    needs: [prepare, build-macos, build-windows]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
+      (needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Generate latest.json & SHA256SUMS.txt
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
           python3 - "$VER" "/tmp/release_notes.txt" <<'PY'
           import re, sys
           ver, out_path = sys.argv[1:3]
@@ -156,28 +244,41 @@ jobs:
               pass
           open(out_path, "w", encoding="utf-8").write(notes)
           PY
+
           if [[ ! -s /tmp/release_notes.txt ]]; then
-            git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" || true
-            git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > /tmp/release_notes.txt || true
-          fi
-          if [[ -s /tmp/release_notes.txt ]]; then
-            TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
-            TACT_DIST_DIR="release-assets" \
-            ./scripts/publish_github.sh "$VER" --stage-only --notes-file /tmp/release_notes.txt \
-              release-assets/Tact-*.dmg release-assets/Tact-*.exe
-          else
-            TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
-            TACT_DIST_DIR="release-assets" \
-            ./scripts/publish_github.sh "$VER" --stage-only \
-              release-assets/Tact-*.dmg release-assets/Tact-*.exe
+            git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}" || true
+            git tag -l --format='%(contents)' "${TAG}" > /tmp/release_notes.txt || true
           fi
 
-      - name: Create GitHub Release
+          shopt -s nullglob
+          ASSETS=(release-assets/Tact-*.dmg release-assets/Tact-*.exe)
+          if [[ ${#ASSETS[@]} -eq 0 ]]; then
+            echo "ERROR: No built installer artifacts found in release-assets/" >&2
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          if [[ -s /tmp/release_notes.txt ]]; then
+            EXTRA_ARGS+=(--notes-file /tmp/release_notes.txt)
+          fi
+          TACT_GITHUB_REPO="${GITHUB_REPOSITORY}" \
+          TACT_DIST_DIR="release-assets" \
+          ./scripts/publish_github.sh "$VER" --stage-only "${EXTRA_ARGS[@]}" "${ASSETS[@]}"
+
+          cat <<EOF >> /tmp/release_notes.txt
+
+          ### 下载说明
+          - **macOS**：Apple Silicon 选 \`Tact-${VER}-macos-arm64.dmg\`，Intel Mac 选 \`Tact-${VER}-macos-x64.dmg\`
+          - **Windows**：常见 64 位选 \`Tact-${VER}-windows-x64-setup.exe\`，ARM64 设备选 \`Tact-${VER}-windows-arm64-setup.exe\`
+          - 完整校验值见 \`SHA256SUMS.txt\`；已安装旧版本可直接通过应用内「检查更新」一键升级。
+          EOF
+
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Tact ${{ github.ref_name }}"
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "Tact ${{ needs.prepare.outputs.tag }}"
           body_path: /tmp/release_notes.txt
-          generate_release_notes: true
           make_latest: true
           files: |
             release-assets/Tact-*.dmg
