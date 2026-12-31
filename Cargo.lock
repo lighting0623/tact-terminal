@@ -5730,7 +5730,7 @@ dependencies = [
 
 [[package]]
 name = "term-app"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5759,7 +5759,7 @@ dependencies = [
 
 [[package]]
 name = "term-completer"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5775,7 +5775,7 @@ dependencies = [
 
 [[package]]
 name = "term-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64",
  "chrono",
@@ -5788,7 +5788,7 @@ dependencies = [
 
 [[package]]
 name = "term-editor"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "serde",
  "unicode-segmentation",
@@ -5796,7 +5796,7 @@ dependencies = [
 
 [[package]]
 name = "term-mcp"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5811,7 +5811,7 @@ dependencies = [
 
 [[package]]
 name = "term-session"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5832,7 +5832,7 @@ dependencies = [
 
 [[package]]
 name = "term-ssh"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
