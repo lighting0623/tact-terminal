@@ -57,6 +57,7 @@ pub enum Action {
     /// To a host.
     Connect,
     Files,
+    ToggleFavorite,
     Edit,
     CopyAddress,
     NewHost,
@@ -202,6 +203,7 @@ struct HostInList {
     /// Where hosts can be ticked.
     is_on_page: bool,
     is_ticked: bool,
+    is_favorite: bool,
 }
 
 fn host_lines(host: HostInList) -> Groups {
@@ -212,9 +214,14 @@ fn host_lines(host: HostInList) -> Groups {
             vec![line(Action::Delete, "删除选中的")],
         ];
     }
+    let fav_label = match host.is_favorite {
+        true => "取消收藏",
+        false => "加入收藏",
+    };
     let mut groups = vec![vec![
         line(Action::Connect, "连接"),
         line(Action::Files, "SFTP 文件").only_if(!host.is_rdp),
+        line(Action::ToggleFavorite, fav_label),
         line(Action::Edit, "编辑"),
         line(Action::CopyAddress, "复制地址"),
     ]];
@@ -354,6 +361,7 @@ impl WorkspaceView {
             is_own: can_be_picked(host),
             is_on_page,
             is_ticked: self.is_picking() && self.ssh_manager.picks.has(&host.id),
+            is_favorite: host.favorite,
         });
         self.open_context_menu(Target::Host(host.id.clone()), groups, ev, cx);
     }
@@ -530,6 +538,7 @@ impl WorkspaceView {
             (
                 Action::Connect
                 | Action::Files
+                | Action::ToggleFavorite
                 | Action::Edit
                 | Action::CopyAddress
                 | Action::NewHost
@@ -552,6 +561,7 @@ impl WorkspaceView {
         match action {
             Action::Connect => self.connect_from_page(host, cx),
             Action::Files => self.open_files_of(host, cx),
+            Action::ToggleFavorite => self.toggle_host_favorite(&host.id, cx),
             Action::Edit => self.open_ssh_manager_page(Some(host), cx),
             Action::CopyAddress => self.copy_text(host.host, "已复制地址", cx),
             Action::Tick => self.toggle_pick(&host, cx),
@@ -766,20 +776,29 @@ mod tests {
             is_on_page: true,
             ..HostInList::default()
         };
-        let all = ["连接", "SFTP 文件", "编辑", "复制地址", "选中", "删除主机"];
+        let all = [
+            "连接",
+            "SFTP 文件",
+            "加入收藏",
+            "编辑",
+            "复制地址",
+            "选中",
+            "删除主机",
+        ];
         assert_eq!(labels(host_lines(host)), all);
         let from_config = HostInList {
             is_own: false,
             ..host
         };
-        assert_eq!(labels(host_lines(from_config)), all[..4]);
+        assert_eq!(labels(host_lines(from_config)), all[..5]);
         // Beside the terminal nothing can be ticked.
         let beside = HostInList {
             is_rdp: true,
             is_on_page: false,
+            is_favorite: true,
             ..host
         };
-        let expected = ["连接", "编辑", "复制地址", "删除主机"];
+        let expected = ["连接", "取消收藏", "编辑", "复制地址", "删除主机"];
         assert_eq!(labels(host_lines(beside)), expected);
         let ticked = HostInList {
             is_ticked: true,

@@ -352,6 +352,8 @@ pub struct SshHostProfile {
     pub auto_warpify: bool,
     #[serde(default)]
     pub from_ssh_config: bool,
+    #[serde(default)]
+    pub favorite: bool,
     #[serde(default = "default_badge_color")]
     pub color_hex: String,
 }
@@ -406,6 +408,7 @@ impl SshHostProfile {
             notes: String::new(),
             auto_warpify: true,
             from_ssh_config: false,
+            favorite: false,
             color_hex: default_badge_color(),
         }
     }
@@ -487,6 +490,9 @@ struct SavedHostsFile {
     groups: Vec<SshHostGroup>,
     #[serde(default)]
     hosts: Vec<SshHostProfile>,
+    /// Persisted favorite host IDs (also preserves stars on `~/.ssh/config` imported hosts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    favorite_ids: Vec<String>,
 }
 
 /// Exportable plain JSON bundle for SSH hosts & groups (omits secrets; use `export_encrypted_backup` for full migration).
@@ -518,6 +524,7 @@ pub struct SshHostStore {
     groups: Vec<SshHostGroup>,
     saved: Vec<SshHostProfile>,
     imported: Vec<SshHostProfile>,
+    favorite_ids: HashSet<String>,
 }
 
 impl SshHostStore {
@@ -549,24 +556,34 @@ impl SshHostStore {
             migrated
         };
 
+        let mut favorite_ids: HashSet<String> = file.favorite_ids.into_iter().collect();
         let mut saved = file.hosts;
         for h in &mut saved {
             h.group = normalize_group_path(&h.group);
+            if h.favorite {
+                favorite_ids.insert(h.id.clone());
+            } else if favorite_ids.contains(&h.id) {
+                h.favorite = true;
+            }
             if !groups.iter().any(|g| g.name == h.group) {
                 groups.push(SshHostGroup::new(h.group.clone(), "#268bd2", false));
             }
         }
 
-        let imported = ssh_config_path
+        let mut imported = ssh_config_path
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|content| parse_ssh_config(&content))
             .unwrap_or_default();
+        for h in &mut imported {
+            h.favorite = favorite_ids.contains(&h.id);
+        }
 
         let mut store = Self {
             config_path,
             groups,
             saved,
             imported,
+            favorite_ids,
         };
         let existing_paths: Vec<(String, String, bool)> = store
             .groups
@@ -632,7 +649,33 @@ impl SshHostStore {
             && let Ok(content) = std::fs::read_to_string(p)
         {
             self.imported = parse_ssh_config(&content);
+            for h in &mut self.imported {
+                h.favorite = self.favorite_ids.contains(&h.id);
+            }
         }
+    }
+
+    pub fn is_favorite(&self, host_id: &str) -> bool {
+        self.favorite_ids.contains(host_id)
+    }
+
+    /// Toggle whether `host_id` (saved or imported from `~/.ssh/config`) is starred in Favorites,
+    /// persisting immediately to `ssh_hosts.toml`. Returns the new favorite state.
+    pub fn toggle_favorite(&mut self, host_id: &str) -> Result<bool> {
+        let now_fav = if self.favorite_ids.remove(host_id) {
+            false
+        } else {
+            self.favorite_ids.insert(host_id.to_string());
+            true
+        };
+        if let Some(host) = self.saved.iter_mut().find(|h| h.id == host_id) {
+            host.favorite = now_fav;
+        }
+        if let Some(host) = self.imported.iter_mut().find(|h| h.id == host_id) {
+            host.favorite = now_fav;
+        }
+        self.save()?;
+        Ok(now_fav)
     }
 
     pub fn groups(&self) -> &[SshHostGroup] {
@@ -737,6 +780,7 @@ impl SshHostStore {
         };
         let before = (self.saved.len(), self.groups.len());
         self.saved.retain(|host| !hosts.contains(&host.id));
+        self.favorite_ids.retain(|id| !hosts.contains(id));
         self.groups.retain(|group| !goes(&group.name));
         let removed = before.0 - self.saved.len();
         if removed == 0 && before.1 == self.groups.len() {
@@ -823,6 +867,11 @@ impl SshHostStore {
             ));
             self.sort_groups_hierarchically();
         }
+        if profile.favorite {
+            self.favorite_ids.insert(profile.id.clone());
+        } else {
+            self.favorite_ids.remove(&profile.id);
+        }
         if let Some(existing) = self.saved.iter_mut().find(|h| h.id == profile.id) {
             *existing = profile;
         } else {
@@ -832,9 +881,12 @@ impl SshHostStore {
     }
 
     pub fn save(&self) -> Result<()> {
+        let mut favorite_ids: Vec<String> = self.favorite_ids.iter().cloned().collect();
+        favorite_ids.sort();
         let body = toml::to_string_pretty(&SavedHostsFile {
             groups: self.groups.clone(),
             hosts: self.saved.clone(),
+            favorite_ids,
         })?;
         term_core::save_config(&self.config_path, &body, false)?;
         Ok(())
@@ -970,10 +1022,18 @@ impl SshHostStore {
                     || (h.host == host.host && h.user == host.user && h.port == host.port)
             }) {
                 let keep_id = existing.id.clone();
+                let keep_fav = existing.favorite || host.favorite;
                 *existing = host;
-                existing.id = keep_id;
+                existing.id = keep_id.clone();
+                existing.favorite = keep_fav;
+                if keep_fav {
+                    self.favorite_ids.insert(keep_id);
+                }
                 summary.updated += 1;
             } else {
+                if host.favorite {
+                    self.favorite_ids.insert(host.id.clone());
+                }
                 self.saved.push(host);
                 summary.added += 1;
             }
@@ -1046,12 +1106,20 @@ impl SshHostStore {
                     || (h.host == host.host && h.user == host.user && h.port == host.port)
             }) {
                 let keep_id = existing.id.clone();
+                let keep_fav = existing.favorite || host.favorite;
                 *existing = host;
                 existing.id = keep_id.clone();
+                existing.favorite = keep_fav;
+                if keep_fav {
+                    self.favorite_ids.insert(keep_id.clone());
+                }
                 summary.updated += 1;
                 keep_id
             } else {
                 let id = host.id.clone();
+                if host.favorite {
+                    self.favorite_ids.insert(id.clone());
+                }
                 self.saved.push(host);
                 summary.added += 1;
                 id
@@ -1241,4 +1309,57 @@ pub fn store_secret(profile_id: &str, secret: &str) -> Result<()> {
 /// Load a host login password from the local encrypted vault.
 pub fn load_secret(profile_id: &str) -> Option<String> {
     crate::vault::load_password(profile_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_favorite_persists_for_saved_and_ssh_config_hosts() {
+        let dir = std::env::temp_dir().join(format!("tact-fav-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts_path = dir.join("ssh_hosts.toml");
+        let ssh_cfg_path = dir.join("config");
+        std::fs::write(
+            &ssh_cfg_path,
+            "Host prod-cfg\n    HostName 10.0.1.50\n    User ops\n",
+        )
+        .unwrap();
+
+        let mut store = SshHostStore::load(hosts_path.clone(), Some(ssh_cfg_path.clone()));
+        let saved = SshHostProfile::new("ECM-sz", "192.168.22.242", "root");
+        let saved_id = saved.id.clone();
+        store.upsert(saved).unwrap();
+
+        let cfg_id = "ssh-config:prod-cfg";
+        assert!(!store.is_favorite(&saved_id));
+        assert!(!store.is_favorite(cfg_id));
+
+        assert!(store.toggle_favorite(&saved_id).unwrap());
+        assert!(store.toggle_favorite(cfg_id).unwrap());
+
+        // Reload from disk and verify both saved and ~/.ssh/config favorites survived.
+        let mut reloaded = SshHostStore::load(hosts_path.clone(), Some(ssh_cfg_path));
+        assert!(reloaded.is_favorite(&saved_id));
+        assert!(reloaded.is_favorite(cfg_id));
+        let all = reloaded.all_hosts();
+        assert!(all.iter().find(|h| h.id == saved_id).unwrap().favorite);
+        assert!(all.iter().find(|h| h.id == cfg_id).unwrap().favorite);
+
+        // Unstar saved host and verify it persists.
+        assert!(!reloaded.toggle_favorite(&saved_id).unwrap());
+        let reloaded2 = SshHostStore::load(hosts_path, None);
+        assert!(!reloaded2.is_favorite(&saved_id));
+        assert!(
+            !reloaded2
+                .saved_hosts()
+                .iter()
+                .find(|h| h.id == saved_id)
+                .unwrap()
+                .favorite
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

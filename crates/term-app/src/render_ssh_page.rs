@@ -1,21 +1,30 @@
-//! The page for hosts. The list stands at its left like beside the terminal, or fills it. Next to
-//! that is the chosen host: first what it is and what can be done with it, and the form when it is
-//! to be changed or a new one is made.
+//! The dedicated Host Manager page (Variant A):
+//! - Left fixed navigation sidebar with smart views (全部主机 / 当前在线 / 常用收藏 / 最近连接 / ssh config)
+//!   and a searchable hierarchical group tree.
+//! - Right focused workspace with wide global search, protocol filter pills, Card Grid (default)
+//!   and Compact Table switcher, collapsed "管理" tools dropdown, and "+ 新建主机".
+//! - Right slide-over detail & edit drawer opened on host click or creation.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, SharedString, Stateful,
-    deferred, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, SharedString,
+    Stateful, deferred, div, prelude::*, px, rgb, svg,
 };
 use term_ssh::{
-    BastionMode, ForwardKind, HostProtocol, MacRdpClient, RdpSettings, SshAuthMethod,
-    SshHostProfile, VaultStatus, generate_totp_now, load_totp_secret, vault_status,
+    BastionMode, ForwardKind, HostProtocol, MacRdpClient, RdpSettings, SSH_CONFIG_GROUP,
+    SshAuthMethod, SshHostGroup, SshHostProfile, VaultStatus, generate_totp_now,
+    group_matches_tree, load_totp_secret, vault_status,
 };
 
-use crate::host_list::{DEFAULT_GROUP, host_badge};
+use crate::host_list::{DEFAULT_GROUP, group_dot, host_badge};
+use crate::host_picks::can_be_picked;
 use crate::icons::{Icons, icon, make_tooltip};
 use crate::modals::{
-    ConfirmState, FormPart, HostFormField, HostFormState, HostPane, SettingsCategory,
-    VaultModalKind,
+    ConfirmState, FormPart, HostFormField, HostFormState, HostPane, HostProtoFilter, HostScope,
+    HostSort, HostViewMode, SettingsCategory, SshManagerState, VaultModalKind,
 };
 use crate::spaces::parse_hex_rgb;
 use crate::text_field::Field;
@@ -23,190 +32,2093 @@ use crate::theme::Theme;
 use crate::ui;
 use crate::workspace::WorkspaceView;
 
-/// Widest that a host and the form grow. In a wider window they stay in the middle.
+/// Widest that a host detail or form grows inside the drawer.
 const CONTENT_W: f32 = 1076.0;
-/// Of the chosen host beside the enlarged list.
-const DRAWER_W: f32 = 560.0;
-const TOOLBAR_H: f32 = 57.0;
+const NAV_W: f32 = 232.0;
+const NAV_W_NARROW: f32 = 196.0;
+const INFO_DRAWER_W: f32 = 460.0;
+const FORM_DRAWER_W: f32 = 540.0;
+const TOOLBAR_H: f32 = 54.0;
+const GRID_CARD_MIN_W: f32 = 268.0;
+const GRID_CARD_GAP: f32 = 12.0;
+
+struct HostPageSnapshot {
+    all_hosts: Vec<SshHostProfile>,
+    groups: Vec<SshHostGroup>,
+    visible_hosts: Vec<SshHostProfile>,
+    live_ids: HashSet<String>,
+    tunnels_by_host: HashMap<String, usize>,
+    group_colors: HashMap<String, String>,
+    prod_groups: HashSet<String>,
+    now_ts: i64,
+}
 
 impl WorkspaceView {
-    /// `grown` is how far the list has got on its way to the size it is to have, from 0 to 1.
-    pub fn render_ssh_manager_page(
-        &self,
-        grown: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let state = &self.ssh_manager;
-        let between = |from: f32, to: f32| from + (to - from) * grown;
-        if state.enlarged {
-            let drawer_w = match state.pane {
-                HostPane::Closed => 0.0,
-                _ => DRAWER_W.min(self.area_w() * 0.62),
-            };
-            let list_w = between(self.hosts_w(), self.area_w() - drawer_w);
-            return div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.render_enlarged_toolbar(cx))
-                .children(self.render_host_notice(cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(self.theme.app_bg)
-                        .child(self.render_enlarged_hosts(list_w, cx))
-                        .when(drawer_w > 0.0, |el| {
-                            el.child(self.render_host_drawer(drawer_w, cx))
-                        }),
-                );
-        }
+    /// Visible hosts on the Host Manager page (used by both rendering and Shift+Click batch picking).
+    pub(crate) fn ssh_page_visible_hosts(&self) -> Vec<SshHostProfile> {
+        let all = self.host_store.read().all_hosts();
+        let live: HashSet<String> = self
+            .live_host_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        ssh_page_visible_hosts_from(&all, &self.ssh_manager, &live)
+    }
 
-        let list_w = between(self.area_w(), self.hosts_w());
+    pub fn render_ssh_manager_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let snap = self.host_page_snapshot();
+
+        let nav_w = if self.area_w() < 860.0 {
+            NAV_W_NARROW
+        } else {
+            NAV_W
+        };
+        let drawer_w = match state.pane {
+            HostPane::Closed => 0.0,
+            HostPane::Info => INFO_DRAWER_W.min(self.area_w() * 0.50),
+            HostPane::Form => FORM_DRAWER_W.min(self.area_w() * 0.56),
+        };
+        let canvas_w = (self.area_w() - nav_w - drawer_w - 40.0).max(240.0);
+
+        let new_group_popover = state.new_group_open.then(|| {
+            deferred(
+                div()
+                    .id("host-new-group-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.ssh_manager.new_group_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(196.0))
+                            .left(px(14.0))
+                            .w(px(320.0))
+                            .occlude()
+                            .shadow(theme.modal_shadows())
+                            .child(self.render_group_form(cx)),
+                    ),
+            )
+        });
+
+        let tools_popover = state.tools_menu_open.then(|| {
+            deferred(
+                div()
+                    .id("host-tools-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.ssh_manager.tools_menu_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(self.render_tools_dropdown(cx)),
+            )
+        });
+
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(self.theme.app_bg)
-            .child(self.render_hosts_sidebar(list_w, None, cx))
+            .bg(theme.app_bg)
+            .child(self.render_nav_sidebar(nav_w, &snap, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .min_h_0()
                     .h_full()
-                    .overflow_hidden()
-                    .opacity(grown)
-                    .child(self.render_toolbar(cx))
+                    .child(self.render_variant_a_toolbar(cx))
                     .children(self.render_host_notice(cx))
-                    .child(self.render_host_pane(false, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.render_main_host_workspace(canvas_w, &snap, cx))
+                            .when(drawer_w > 0.0, |el| {
+                                el.child(self.render_host_drawer(drawer_w, cx))
+                            }),
+                    ),
             )
+            .children(new_group_popover)
+            .children(tools_popover)
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Above the page
-    // ---------------------------------------------------------------------------------------------
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = self.theme;
-        let (hosts, groups) = {
+    fn host_page_snapshot(&self) -> HostPageSnapshot {
+        let (all_hosts, groups) = {
             let store = self.host_store.read();
-            let hosts = store.saved_hosts();
-            // The group for the rest does not count as long as there is no rest.
-            let is_used =
-                |name: &str| name != DEFAULT_GROUP || hosts.iter().any(|host| host.group == name);
-            let groups = store.groups().iter().filter(|group| is_used(&group.name));
-            (hosts.len(), groups.count())
+            (store.all_hosts(), store.groups().to_vec())
         };
-        let is_tight = self.page_w() < 860.0;
-        toolbar(theme)
-            .px(px(self.pane_padding()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(format!("{hosts} 台已保存 · {groups} 分组")),
-            )
-            .children(self.page_tools(is_tight, cx))
+        let live_ids: HashSet<String> = self
+            .live_host_ids()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let visible_hosts = ssh_page_visible_hosts_from(&all_hosts, &self.ssh_manager, &live_ids);
+        let mut tunnels_by_host: HashMap<String, usize> = HashMap::new();
+        for snap in self.shared.tunnel_daemon.snapshots() {
+            *tunnels_by_host.entry(snap.host_id).or_default() += 1;
+        }
+        let mut group_colors = HashMap::with_capacity(groups.len() + 1);
+        let mut prod_groups = HashSet::new();
+        for g in &groups {
+            group_colors.insert(g.name.clone(), g.color_hex.clone());
+            if g.is_production {
+                prod_groups.insert(g.name.clone());
+            }
+        }
+        group_colors.insert(SSH_CONFIG_GROUP.into(), "#2aa198".into());
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        HostPageSnapshot {
+            all_hosts,
+            groups,
+            visible_hosts,
+            live_ids,
+            tunnels_by_host,
+            group_colors,
+            prod_groups,
+            now_ts,
+        }
     }
 
-    fn render_enlarged_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    // ---------------------------------------------------------------------------------------------
+    // Left Fixed Navigation Sidebar (Smart Views + Hierarchical Group Tree)
+    // ---------------------------------------------------------------------------------------------
+
+    fn render_nav_sidebar(
+        &self,
+        width: f32,
+        snap: &HostPageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = self.theme;
-        let is_tight = self.area_w() < 1240.0;
-        // The search box and the button stay where they are when the list is not enlarged.
-        let search_w = self.hosts_w().min(360.0) - 65.0;
-        let form = self.ssh_manager.new_group_open.then(|| {
-            deferred(
-                div()
-                    .absolute()
-                    .top(px(TOOLBAR_H - 4.0))
-                    .left(px(search_w + 340.0))
-                    .w(px(320.0))
-                    .occlude()
-                    .child(self.render_group_form(cx)),
+        let state = &self.ssh_manager;
+        let searching = !state.search.trim().is_empty();
+
+        let total_count = snap.all_hosts.len();
+        let online_count = snap
+            .all_hosts
+            .iter()
+            .filter(|h| snap.live_ids.contains(&h.id))
+            .count();
+        let fav_count = snap.all_hosts.iter().filter(|h| h.favorite).count();
+        let recent_count = snap
+            .all_hosts
+            .iter()
+            .filter(|h| state.last_visit_of(h).is_some())
+            .count();
+        let config_count = snap.all_hosts.iter().filter(|h| h.from_ssh_config).count();
+
+        let smart_row = |id: &'static str,
+                         scope: HostScope,
+                         leading: AnyElement,
+                         label: &'static str,
+                         count: usize,
+                         highlight_green: bool,
+                         cx: &mut Context<Self>| {
+            let active = !searching && state.scope == scope;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .h(px(30.0))
+                .px(px(9.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .map(|el| match active {
+                    true => el
+                        .bg(theme.chosen_bg)
+                        .text_color(theme.chosen_text)
+                        .font_weight(FontWeight::SEMIBOLD),
+                    false => el
+                        .text_color(theme.text_primary)
+                        .hover(move |s| s.bg(theme.hover_bg)),
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.ssh_manager.scope = scope.clone();
+                        this.ssh_manager.search.clear();
+                        this.ssh_manager.search_focused = false;
+                        this.ssh_manager.group_filter_focused = false;
+                        this.ssh_manager.tools_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(leading)
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .rounded(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(if active || highlight_green {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .map(|el| {
+                            if highlight_green && count > 0 && !active {
+                                el.bg(theme.accent_green.opacity(0.14))
+                                    .text_color(theme.accent_green)
+                            } else if active {
+                                el.text_color(theme.chosen_text)
+                            } else {
+                                el.text_color(theme.text_muted)
+                            }
+                        })
+                        .child(count.to_string()),
+                )
+        };
+
+        let all_row = smart_row(
+            "nav-scope-all",
+            HostScope::All,
+            icon(
+                Icons::SERVER,
+                px(13.0),
+                if !searching && state.scope == HostScope::All {
+                    theme.chosen_text
+                } else {
+                    theme.text_secondary
+                },
+            )
+            .into_any_element(),
+            "全部主机",
+            total_count,
+            false,
+            cx,
+        );
+        let online_row = smart_row(
+            "nav-scope-online",
+            HostScope::Online,
+            div()
+                .w(px(13.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::dot(
+                    7.0,
+                    if online_count > 0 {
+                        theme.accent_green
+                    } else {
+                        theme.border_strong
+                    },
+                ))
+                .into_any_element(),
+            "当前在线",
+            online_count,
+            true,
+            cx,
+        );
+        let fav_row = smart_row(
+            "nav-scope-fav",
+            HostScope::Favorites,
+            icon(
+                if fav_count > 0 {
+                    Icons::STAR_FILLED
+                } else {
+                    Icons::STAR
+                },
+                px(13.0),
+                if fav_count > 0 {
+                    star_gold(theme)
+                } else {
+                    theme.text_muted
+                },
+            )
+            .into_any_element(),
+            "常用收藏",
+            fav_count,
+            false,
+            cx,
+        );
+        let recent_row = smart_row(
+            "nav-scope-recent",
+            HostScope::Recent,
+            icon(
+                Icons::CLOCK,
+                px(13.0),
+                if !searching && state.scope == HostScope::Recent {
+                    theme.chosen_text
+                } else {
+                    theme.text_secondary
+                },
+            )
+            .into_any_element(),
+            "最近连接",
+            recent_count,
+            false,
+            cx,
+        );
+        let show_config = config_count > 0 || state.scope == HostScope::SshConfig;
+        let config_row = show_config.then(|| {
+            smart_row(
+                "nav-scope-config",
+                HostScope::SshConfig,
+                icon(
+                    Icons::FILE_TEXT,
+                    px(13.0),
+                    if !searching && state.scope == HostScope::SshConfig {
+                        theme.chosen_text
+                    } else {
+                        theme.accent_cyan
+                    },
+                )
+                .into_any_element(),
+                "ssh config",
+                config_count,
+                false,
+                cx,
             )
         });
-        toolbar(theme)
-            .relative()
-            .pl(px(12.0))
-            .pr(px(20.0))
-            .child(self.render_host_search(cx).w(px(search_w)).flex_shrink_0())
-            .child(ui::secondary_icon_btn(
-                theme,
-                "shrink-hosts",
-                Icons::SHRINK,
-                "缩小",
-                cx.listener(|this, _, _, cx| this.toggle_enlarged_hosts(cx)),
-            ))
-            .child(self.render_host_filter(cx).w(px(236.0)))
-            .child(self.render_new_group_btn(cx))
-            .child(div().flex_1())
-            .children(self.page_tools(is_tight, cx))
-            .children(form)
+
+        // Visible stored groups (exclude unused default group unless selected).
+        let stored_groups: Vec<SshHostGroup> = snap
+            .groups
+            .iter()
+            .filter(|g| {
+                g.name != DEFAULT_GROUP
+                    || state.scope == HostScope::Group(DEFAULT_GROUP.into())
+                    || snap
+                        .all_hosts
+                        .iter()
+                        .any(|h| group_matches_tree(&h.group, &g.name))
+            })
+            .cloned()
+            .collect();
+        let total_groups = stored_groups.len();
+        let nav_groups = visible_nav_groups(
+            &stored_groups,
+            &state.group_filter,
+            &state.nav_folded_groups,
+        );
+
+        let any_has_children = nav_groups.iter().any(|(_, has_children)| *has_children);
+        let group_rows: Vec<AnyElement> = nav_groups
+            .into_iter()
+            .enumerate()
+            .map(|(i, (group, has_children))| {
+                let count = snap
+                    .all_hosts
+                    .iter()
+                    .filter(|h| group_matches_tree(&h.group, &group.name))
+                    .count();
+                let depth = group.depth() as f32;
+                let active = !searching && state.scope == HostScope::Group(group.name.clone());
+                let is_folded = state.nav_folded_groups.contains(&group.name);
+                let hover: SharedString = format!("nav-group-row-{i}").into();
+                let select_name = group.name.clone();
+                let toggle_name = group.name.clone();
+                let add_name = group.name.clone();
+                let menu_group = group.clone();
+
+                div()
+                    .id(("nav-group", i))
+                    .group(hover.clone())
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(30.0))
+                    .pl(px(8.0 + depth * 14.0))
+                    .pr(px(7.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .map(|el| match active {
+                        true => el
+                            .bg(theme.chosen_bg)
+                            .text_color(theme.chosen_text)
+                            .font_weight(FontWeight::SEMIBOLD),
+                        false => el
+                            .text_color(theme.text_primary)
+                            .hover(move |s| s.bg(theme.hover_bg)),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.ssh_manager.scope = HostScope::Group(select_name.clone());
+                            this.ssh_manager.search.clear();
+                            this.ssh_manager.search_focused = false;
+                            this.ssh_manager.group_filter_focused = false;
+                            this.ssh_manager.tools_menu_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev, _, cx| {
+                            this.open_group_menu(&menu_group, ev, cx);
+                        }),
+                    )
+                    .when(any_has_children, |el| {
+                        el.child(if has_children {
+                            div()
+                                .id(("nav-group-fold", i))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .size(px(14.0))
+                                .rounded(px(4.0))
+                                .hover(move |s| s.bg(theme.border_subtle))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.ssh_manager.toggle_nav_group(&toggle_name);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(icon(
+                                    if is_folded {
+                                        Icons::CHEVRON_RIGHT
+                                    } else {
+                                        Icons::CHEVRON_DOWN
+                                    },
+                                    px(11.0),
+                                    theme.text_muted,
+                                ))
+                                .into_any_element()
+                        } else {
+                            div().w(px(14.0)).flex_shrink_0().into_any_element()
+                        })
+                    })
+                    .child(group_dot(&group))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(group.leaf_name().to_string()),
+                    )
+                    .when(group.is_production, |el| {
+                        el.child(ui::tag("生", theme.err_chip_bg, theme.accent_red))
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(if active {
+                                theme.chosen_text
+                            } else {
+                                theme.text_muted
+                            })
+                            .group_hover(hover.clone(), |s| s.opacity(0.0))
+                            .child(count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(("nav-group-add", i))
+                            .absolute()
+                            .right(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded(px(5.0))
+                            .bg(theme.app_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .opacity(0.0)
+                            .group_hover(hover, |s| s.opacity(1.0))
+                            .hover(move |s| s.bg(theme.chosen_bg).border_color(theme.accent_warp))
+                            .tooltip(make_tooltip(
+                                format!("在「{}」新建主机", group.leaf_name()),
+                                theme,
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ssh_manager.scope = HostScope::Group(add_name.clone());
+                                    this.new_host_in_group(&add_name, cx);
+                                }),
+                            )
+                            .child(icon(Icons::PLUS, px(11.0), theme.accent_warp)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let group_filter_active = self.focused_field() == Some(Field::HostGroupFilter);
+        let has_group_filter = !state.group_filter.trim().is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(width))
+            .h_full()
+            .bg(theme.sidebar_bg)
+            .border_r_1()
+            .border_color(theme.border_subtle)
+            // Top smart views
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .px(px(10.0))
+                    .pt(px(12.0))
+                    .pb(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(all_row)
+                    .child(online_row)
+                    .child(fav_row)
+                    .child(recent_row)
+                    .children(config_row),
+            )
+            // Group tree section header + quick filter
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .px(px(10.0))
+                    .pt(px(10.0))
+                    .pb(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_muted)
+                                            .child("主机分组"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("({total_groups})")),
+                                    ),
+                            )
+                            .child(
+                                ui::row_action(
+                                    theme,
+                                    "nav-new-group",
+                                    "+ 新建",
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let st = &mut this.ssh_manager;
+                                        st.new_group_open = !st.new_group_open;
+                                        st.new_group_parent = None;
+                                        st.search_focused = false;
+                                        st.group_filter_focused = false;
+                                        st.tools_menu_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .h(px(21.0))
+                                .px(px(7.0)),
+                            ),
+                    )
+                    .child(
+                        ui::input_box(theme, group_filter_active)
+                            .id("host-group-filter")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .gap(px(6.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.leave_side_inputs(cx);
+                                    this.ssh_manager.group_filter_focused = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(Icons::SEARCH, px(11.5), theme.text_muted))
+                            .child(self.render_field(
+                                Field::HostGroupFilter,
+                                &state.group_filter,
+                                "筛选分组…",
+                                12.5,
+                                cx,
+                            ))
+                            .when(has_group_filter, |el| {
+                                el.child(
+                                    div()
+                                        .id("clear-group-filter")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(16.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(theme.hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.ssh_manager.group_filter.clear();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(icon(Icons::CLOSE, px(10.0), theme.text_muted)),
+                                )
+                            }),
+                    ),
+            )
+            // Scrollable group tree
+            .child(
+                div()
+                    .id("host-nav-groups")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(8.0))
+                    .pb(px(12.0))
+                    .gap(px(2.0))
+                    .children(group_rows)
+                    .when(has_group_filter && total_groups > 0, |el| {
+                        // Show empty hint if group filter matched nothing.
+                        let any_match = !visible_nav_groups(
+                            &stored_groups,
+                            &state.group_filter,
+                            &state.nav_folded_groups,
+                        )
+                        .is_empty();
+                        el.when(!any_match, |el| {
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .py_4()
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("没有匹配的分组"),
+                            )
+                        })
+                    }),
+            )
     }
 
-    /// What can be done with all hosts. Without words when there `is_tight` room.
-    fn page_tools(&self, is_tight: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    // ---------------------------------------------------------------------------------------------
+    // Top Toolbar (Search + Protocol + View Toggle + 管理 Dropdown + 新建主机)
+    // ---------------------------------------------------------------------------------------------
+
+    fn render_variant_a_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let has_search = !state.search.trim().is_empty();
+        let is_tight = self.area_w() < 1080.0;
+
+        let search_box = ui::input_box(theme, self.is_searching_hosts())
+            .id("host-global-search")
+            .flex_1()
+            .min_w(px(150.0))
+            .max_w(px(420.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.leave_side_inputs(cx);
+                    this.mcp_port_focused = false;
+                    this.ssh_agent_socket_focused = false;
+                    this.audit_search_focused = false;
+                    this.ssh_manager.search_focused = true;
+                    cx.notify();
+                }),
+            )
+            .child(icon(Icons::SEARCH, px(13.0), theme.text_muted))
+            .child(self.render_field(
+                Field::HostQuery,
+                &state.search,
+                "全局搜索主机名、IP、分组、备注…",
+                14.0,
+                cx,
+            ))
+            .when(has_search, |el| {
+                el.child(
+                    div()
+                        .id("clear-host-search")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.hover_bg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.ssh_manager.search.clear();
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon(Icons::CLOSE, px(10.5), theme.text_muted)),
+                )
+            });
+
+        let proto_pills = ui::segmented(theme)
+            .h(px(32.0))
+            .children(HostProtoFilter::ALL.map(|proto| {
+                ui::segment(
+                    theme,
+                    ("host-proto", proto as usize),
+                    proto.label(),
+                    state.proto_filter == proto,
+                    cx.listener(move |this, _, _, cx| {
+                        this.ssh_manager.proto_filter = proto;
+                        cx.notify();
+                    }),
+                )
+                .px(px(if is_tight { 8.0 } else { 10.0 }))
+            }));
+
+        let view_switcher = ui::segmented(theme)
+            .h(px(32.0))
+            .child(view_mode_btn(
+                theme,
+                "host-view-cards",
+                Icons::GRID,
+                "卡片视图",
+                state.view_mode == HostViewMode::Cards,
+                cx.listener(|this, _, _, cx| {
+                    this.ssh_manager.view_mode = HostViewMode::Cards;
+                    cx.notify();
+                }),
+            ))
+            .child(view_mode_btn(
+                theme,
+                "host-view-table",
+                Icons::LIST,
+                "列表视图",
+                state.view_mode == HostViewMode::Table,
+                cx.listener(|this, _, _, cx| {
+                    this.ssh_manager.view_mode = HostViewMode::Table;
+                    cx.notify();
+                }),
+            ));
+
+        let manage_btn = ui::secondary_icon_btn(
+            theme,
+            "hosts-tools-menu",
+            Icons::MORE,
+            "管理",
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.ssh_manager.new_group_open = false;
+                this.ssh_manager.tools_menu_open = !this.ssh_manager.tools_menu_open;
+                cx.notify();
+            }),
+        )
+        .when(state.tools_menu_open, |el| {
+            el.bg(theme.chosen_bg)
+                .border_color(theme.accent_warp)
+                .text_color(theme.chosen_text)
+        })
+        .child(icon(Icons::CHEVRON_DOWN, px(11.0), theme.text_muted));
+
+        let new_host_btn = ui::primary_icon_btn(
+            theme,
+            "hosts-new",
+            Icons::PLUS,
+            "新建主机",
+            cx.listener(|this, _, _, cx| {
+                this.ssh_manager.tools_menu_open = false;
+                this.ssh_manager_new_host(cx);
+            }),
+        );
+
+        toolbar(theme)
+            .px(px(20.0))
+            .gap(px(10.0))
+            .child(search_box)
+            .child(proto_pills)
+            .child(div().flex_1())
+            .child(view_switcher)
+            .child(manage_btn)
+            .child(new_host_btn)
+    }
+
+    fn render_tools_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         type OnClick = fn(&mut WorkspaceView, &mut Context<WorkspaceView>);
         let theme = self.theme;
-        let (vault, on_vault): (_, OnClick) = match vault_status() {
-            VaultStatus::Unprotected => ("设主密码", |this, cx| {
+        let (vault_label, on_vault): (&'static str, OnClick) = match vault_status() {
+            VaultStatus::Unprotected => ("设置保险库主密码", |this, cx| {
                 this.open_vault_modal(VaultModalKind::SetMasterPassword, cx);
             }),
-            VaultStatus::Unlocked => ("改主密码", |this, cx| {
+            VaultStatus::Unlocked => ("修改保险库主密码", |this, cx| {
                 this.open_vault_modal(VaultModalKind::ChangeMasterPassword, cx);
             }),
             VaultStatus::Locked => ("解锁保险库", |this, cx| {
-                let kind = VaultModalKind::Unlock {
-                    pending_connect: None,
-                    hint: None,
-                };
-                this.open_vault_modal(kind, cx);
+                this.open_vault_modal(
+                    VaultModalKind::Unlock {
+                        pending_connect: None,
+                        hint: None,
+                    },
+                    cx,
+                );
             }),
         };
-        let tools: [(&'static str, &'static [u8], &'static str, OnClick); 5] = [
-            ("hosts-keys", Icons::KEY, "密钥", |this, cx| {
-                this.open_settings_tab(Some(SettingsCategory::Keys), cx);
-            }),
-            ("hosts-vault", Icons::LOCK, vault, on_vault),
-            ("hosts-import", Icons::DOWNLOAD, "导入", |this, cx| {
-                this.prompt_import_ssh_hosts(cx);
-            }),
-            ("hosts-backup", Icons::UPLOAD, "加密备份", |this, cx| {
-                this.prompt_export_encrypted_backup(cx);
-            }),
-            ("hosts-export", Icons::FILE, "导出 Config", |this, cx| {
-                this.prompt_export_ssh_hosts(false, cx);
-            }),
-        ];
-        tools
-            .into_iter()
-            .map(|(id, svg, label, on_click)| {
-                let on_click = cx.listener(move |this, _, _, cx| on_click(this, cx));
-                match is_tight {
-                    true => ui::square_btn(theme, id, svg, theme.text_secondary, label, on_click),
-                    false => ui::secondary_icon_btn(theme, id, svg, label, on_click),
+
+        let item = |id: &'static str,
+                    svg_data: &'static [u8],
+                    label: &'static str,
+                    action: OnClick,
+                    cx: &mut Context<Self>| {
+            ui::choice_row(theme, id, false)
+                .h(px(30.0))
+                .px(px(9.0))
+                .gap(px(8.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.ssh_manager.tools_menu_open = false;
+                        action(this, cx);
+                    }),
+                )
+                .child(icon(svg_data, px(13.0), theme.text_secondary))
+                .child(label)
+        };
+
+        div()
+            .absolute()
+            .top(px(TOOLBAR_H - 4.0))
+            .right(px(124.0))
+            .w(px(214.0))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                ui::menu(theme)
+                    .child(item(
+                        "tool-keys",
+                        Icons::KEY,
+                        "密钥与 SSH Agent",
+                        |this, cx| this.open_settings_tab(Some(SettingsCategory::Keys), cx),
+                        cx,
+                    ))
+                    .child(item("tool-vault", Icons::LOCK, vault_label, on_vault, cx))
+                    .child(ui::menu_divider(theme))
+                    .child(item(
+                        "tool-import",
+                        Icons::DOWNLOAD,
+                        "导入主机",
+                        |this, cx| this.prompt_import_ssh_hosts(cx),
+                        cx,
+                    ))
+                    .child(item(
+                        "tool-backup",
+                        Icons::UPLOAD,
+                        "导出加密备份",
+                        |this, cx| this.prompt_export_encrypted_backup(cx),
+                        cx,
+                    ))
+                    .child(item(
+                        "tool-export",
+                        Icons::FILE,
+                        "导出 SSH Config",
+                        |this, cx| this.prompt_export_ssh_hosts(false, cx),
+                        cx,
+                    ))
+                    .child(ui::menu_divider(theme))
+                    .child(item(
+                        "tool-reload-cfg",
+                        Icons::REFRESH,
+                        "重新读取 ~/.ssh/config",
+                        |this, cx| {
+                            this.host_store.write().reload_ssh_config();
+                            this.show_toast("已重新读取 ~/.ssh/config", cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Right Main Workspace (Subheader + Card Grid / Compact Table + Batch Picks Bar)
+    // ---------------------------------------------------------------------------------------------
+
+    fn render_main_host_workspace(
+        &self,
+        canvas_w: f32,
+        snap: &HostPageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let is_empty = snap.visible_hosts.is_empty();
+
+        let body: AnyElement = if is_empty {
+            self.render_workspace_empty(cx).into_any_element()
+        } else {
+            match state.view_mode {
+                HostViewMode::Cards => self
+                    .render_host_card_grid(canvas_w, snap, cx)
+                    .into_any_element(),
+                HostViewMode::Table => self
+                    .render_host_table(canvas_w, snap, cx)
+                    .into_any_element(),
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(self.render_scope_subheader(snap, cx))
+            .child(
+                div()
+                    .id("host-main-canvas")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(px(20.0))
+                    .pb(px(24.0))
+                    .child(body),
+            )
+            .children(self.render_picks_bar(true, cx).map(|bar| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(20.0))
+                    .py(px(10.0))
+                    .bg(theme.sidebar_bg)
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .child(bar)
+            }))
+    }
+
+    fn render_scope_subheader(
+        &self,
+        snap: &HostPageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let query = state.search.trim();
+        let count = snap.visible_hosts.len();
+
+        let (leading, title, is_prod_group): (Option<AnyElement>, String, bool) = if !query
+            .is_empty()
+        {
+            (
+                Some(icon(Icons::SEARCH, px(14.0), theme.accent_warp).into_any_element()),
+                format!("搜索「{query}」"),
+                false,
+            )
+        } else {
+            match &state.scope {
+                HostScope::All => (None, "全部主机".into(), false),
+                HostScope::Online => (
+                    Some(ui::dot(8.0, theme.accent_green).into_any_element()),
+                    "当前在线".into(),
+                    false,
+                ),
+                HostScope::Favorites => (
+                    Some(icon(Icons::STAR_FILLED, px(14.0), star_gold(theme)).into_any_element()),
+                    "常用收藏".into(),
+                    false,
+                ),
+                HostScope::Recent => (
+                    Some(icon(Icons::CLOCK, px(14.0), theme.text_secondary).into_any_element()),
+                    "最近连接".into(),
+                    false,
+                ),
+                HostScope::SshConfig => (
+                    Some(icon(Icons::FILE_TEXT, px(14.0), theme.accent_cyan).into_any_element()),
+                    "~/.ssh/config".into(),
+                    false,
+                ),
+                HostScope::Group(name) => {
+                    let hex = snap
+                        .group_colors
+                        .get(name)
+                        .map(String::as_str)
+                        .unwrap_or("#268bd2");
+                    let dot = ui::dot(8.0, rgb(parse_hex_rgb(hex, 0x268bd2))).into_any_element();
+                    let is_prod = snap
+                        .prod_groups
+                        .iter()
+                        .any(|pg| group_matches_tree(name, pg));
+                    (Some(dot), name.replace('/', " / "), is_prod)
                 }
+            }
+        };
+
+        let group_connect_btn = match &state.scope {
+            HostScope::Group(name) if query.is_empty() && count > 0 => {
+                let opened = name.clone();
+                Some(
+                    ui::row_action(
+                        theme,
+                        "scope-connect-all",
+                        "全部连接",
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_host_group_in_space(&opened, cx);
+                        }),
+                    )
+                    .text_color(theme.accent_warp)
+                    .tooltip(make_tooltip(
+                        format!("批量连接该分组的 {count} 台主机"),
+                        theme,
+                    )),
+                )
+            }
+            _ => None,
+        };
+
+        let reload_cfg_btn = (query.is_empty() && state.scope == HostScope::SshConfig).then(|| {
+            ui::row_action(
+                theme,
+                "scope-reload-ssh-config",
+                "重新读取",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.host_store.write().reload_ssh_config();
+                    this.show_toast("已重新读取 ~/.ssh/config", cx);
+                    cx.notify();
+                }),
+            )
+        });
+
+        let sort_bar = ui::segmented(theme)
+            .h(px(26.0))
+            .children(HostSort::ALL.map(|sort| {
+                ui::segment(
+                    theme,
+                    ("host-sort", sort as usize),
+                    sort.label(),
+                    state.sort == sort,
+                    cx.listener(move |this, _, _, cx| {
+                        this.ssh_manager.sort = sort;
+                        cx.notify();
+                    }),
+                )
+                .px(px(8.0))
+                .text_size(px(11.0))
+            }));
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .pt(px(14.0))
+            .pb(px(11.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .flex_1()
+                    .children(leading)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_command)
+                            .child(title),
+                    )
+                    .when(is_prod_group, |el| el.child(ui::production_tag(theme)))
+                    .child(ui::tag(
+                        format!("{count} 台"),
+                        theme.surface_elevated,
+                        theme.text_secondary,
+                    ))
+                    .when(!query.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("跨全部分组"),
+                        )
+                        .child(ui::row_action(
+                            theme,
+                            "subheader-clear-search",
+                            "清除搜索",
+                            cx.listener(|this, _, _, cx| {
+                                this.ssh_manager.search.clear();
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .children(group_connect_btn)
+                    .children(reload_cfg_btn),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(sort_bar),
+            )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Card Grid View (Default)
+    // ---------------------------------------------------------------------------------------------
+
+    fn render_host_card_grid(
+        &self,
+        canvas_w: f32,
+        snap: &HostPageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cols = ((canvas_w + GRID_CARD_GAP) / (GRID_CARD_MIN_W + GRID_CARD_GAP))
+            .floor()
+            .clamp(1.0, 5.0) as u16;
+        let cards: Vec<AnyElement> = snap
+            .visible_hosts
+            .iter()
+            .enumerate()
+            .map(|(i, host)| {
+                self.render_variant_a_card(i, host, snap, cx)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .grid()
+            .grid_cols(cols)
+            .gap(px(GRID_CARD_GAP))
+            .children(cards)
+    }
+
+    fn render_variant_a_card(
+        &self,
+        i: usize,
+        host: &SshHostProfile,
+        snap: &HostPageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let is_live = snap.live_ids.contains(&host.id);
+        let is_rdp = host.protocol == HostProtocol::Rdp;
+        let is_own = can_be_picked(host);
+        let is_picking = self.is_picking();
+        let is_ticked = is_picking && state.picks.has(&host.id);
+        let is_chosen = !is_picking
+            && state.pane != HostPane::Closed
+            && state.selected_id.as_deref() == Some(host.id.as_str());
+        let has_menu = self.has_host_menu(&host.id);
+        let is_prod = is_profile_production(host, &snap.prod_groups);
+        let tunnel_count = snap.tunnels_by_host.get(&host.id).copied().unwrap_or(0);
+        let recent_label = state
+            .last_visit_of(host)
+            .map(|ts| format_relative_visit(ts, snap.now_ts));
+
+        let hover: SharedString = format!("va-card-{i}").into();
+        let group_hex = snap
+            .group_colors
+            .get(&host.group)
+            .map(String::as_str)
+            .unwrap_or("#268bd2");
+        let group_leaf = display_group_leaf(&host.group);
+
+        let status_dot = ui::dot(
+            7.0,
+            if is_live {
+                theme.accent_green
+            } else {
+                theme.border_strong
+            },
+        );
+        let leading: AnyElement = if is_own {
+            let pick_host = host.clone();
+            self.tickable(
+                ("va-card-tick", i),
+                hover.clone(),
+                status_dot,
+                ui::checkbox(theme, is_ticked),
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.leave_side_inputs(cx);
+                    match ev.modifiers.shift {
+                        true => {
+                            this.pick_with_click(&pick_host, &ev.modifiers, cx);
+                        }
+                        false => this.toggle_pick(&pick_host, cx),
+                    }
+                }),
+            )
+            .into_any_element()
+        } else {
+            status_dot.into_any_element()
+        };
+
+        let fav_id = host.id.clone();
+        let is_fav = host.favorite;
+        let star_btn = div()
+            .id(("va-card-fav", i))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(24.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.hover_bg))
+            .tooltip(make_tooltip(
+                if is_fav {
+                    "取消收藏"
+                } else {
+                    "加入常用收藏"
+                },
+                theme,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_host_favorite(&fav_id, cx);
+                }),
+            )
+            .child(
+                div()
+                    .when(!is_fav, |el| {
+                        el.opacity(0.4)
+                            .group_hover(hover.clone(), |s| s.opacity(1.0))
+                    })
+                    .child(icon(
+                        if is_fav {
+                            Icons::STAR_FILLED
+                        } else {
+                            Icons::STAR
+                        },
+                        px(13.5),
+                        if is_fav {
+                            star_gold(theme)
+                        } else {
+                            theme.text_muted
+                        },
+                    )),
+            );
+
+        let pressed = host.clone();
+        let menu_host = host.clone();
+        let copy_addr = host.host.clone();
+        let files_host = host.clone();
+        let connect_host = host.clone();
+        let connect_hover: SharedString = format!("va-card-connect-{i}").into();
+
+        div()
+            .id(("va-card", i))
+            .group(hover.clone())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(10.0))
+            .min_w_0()
+            .p(px(14.0))
+            .rounded(px(11.0))
+            .cursor_pointer()
+            .bg(theme.card_bg)
+            .border_1()
+            .shadow(theme.card_shadow())
+            .map(|el| {
+                if is_ticked {
+                    el.bg(theme.chosen_bg).border_color(theme.accent_warp)
+                } else if is_chosen {
+                    el.border_color(theme.accent_warp)
+                } else if has_menu {
+                    el.border_color(theme.border_strong)
+                } else {
+                    el.border_color(theme.border_subtle)
+                        .hover(move |s| s.border_color(theme.border_strong))
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.leave_side_inputs(cx);
+                    if this.pick_with_click(&pressed, &ev.modifiers, cx) {
+                        return;
+                    }
+                    if ev.click_count == 2 {
+                        this.connect_from_page(pressed.clone(), cx);
+                    } else {
+                        this.ssh_manager.picks.go_on_from(&pressed.id);
+                        this.ssh_manager_select_host(pressed.clone(), cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev, _, cx| this.open_host_menu(&menu_host, ev, cx)),
+            )
+            // Top: status + name + badges + star, then monospace address
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .child(leading)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_command)
+                                    .child(host.name.clone()),
+                            )
+                            .when(is_prod, |el| el.child(ui::production_tag(theme)))
+                            .child(protocol_chip(theme, host))
+                            .child(star_btn),
+                    )
+                    .child(
+                        div()
+                            .pl(px(14.0))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(self.settings.font_family.clone())
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary)
+                            .child(host.display_address()),
+                    ),
+            )
+            // Bottom: group + tunnel/recent meta | quick actions
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .pt(px(9.0))
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(ui::dot(6.0, rgb(parse_hex_rgb(group_hex, 0x268bd2))))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(group_leaf),
+                            )
+                            .when(tunnel_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id(("va-card-tunnel", i))
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme.accent_green.opacity(0.14))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.accent_green)
+                                        .tooltip(make_tooltip(
+                                            format!("{tunnel_count} 条常驻隧道运行中"),
+                                            theme,
+                                        ))
+                                        .child(icon(Icons::LINK, px(10.0), theme.accent_green))
+                                        .child(tunnel_count.to_string()),
+                                )
+                            })
+                            .when(tunnel_count == 0, |el| {
+                                el.when_some(recent_label, |el, rel| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("· {rel}")),
+                                    )
+                                })
+                            }),
+                    )
+                    .when(!is_picking, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(ui::icon_btn(
+                                    theme,
+                                    format!("va-card-copy-{i}"),
+                                    Icons::COPY,
+                                    "复制地址",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_text(copy_addr.clone(), "已复制地址", cx);
+                                    }),
+                                ))
+                                .when(!is_rdp, |el| {
+                                    el.child(ui::icon_btn(
+                                        theme,
+                                        format!("va-card-sftp-{i}"),
+                                        Icons::FOLDER,
+                                        "打开 SFTP 文件",
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_files_of(files_host.clone(), cx);
+                                        }),
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .id(("va-card-connect", i))
+                                        .group(connect_hover.clone())
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .h(px(24.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(theme.chosen_bg)
+                                        .hover(move |s| s.bg(theme.accent_fill))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.connect_from_page(connect_host.clone(), cx);
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .data(Icons::PLAY)
+                                                .size(px(10.5))
+                                                .flex_shrink_0()
+                                                .text_color(theme.chosen_text)
+                                                .group_hover(connect_hover.clone(), move |s| {
+                                                    s.text_color(theme.accent_fg)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.chosen_text)
+                                                .group_hover(connect_hover, move |s| {
+                                                    s.text_color(theme.accent_fg)
+                                                })
+                                                .child("连接"),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Compact Table View (1-click toggle)
+    // ---------------------------------------------------------------------------------------------
+
+    fn render_host_table(
+        &self,
+        canvas_w: f32,
+        snap: &HostPageSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let show_recent = canvas_w >= 760.0;
+        let show_group = canvas_w >= 610.0;
+        let show_proto = canvas_w >= 500.0;
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(33.0))
+            .px(px(12.0))
+            .bg(theme.sidebar_bg)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_muted)
+            .child(div().w(px(24.0)).flex_shrink_0())
+            .child(div().flex_1().min_w(px(130.0)).child("主机名称"))
+            .child(div().w(px(210.0)).flex_shrink_0().child("地址"))
+            .when(show_proto, |el| {
+                el.child(div().w(px(74.0)).flex_shrink_0().child("协议"))
+            })
+            .when(show_group, |el| {
+                el.child(div().w(px(130.0)).flex_shrink_0().child("分组"))
+            })
+            .when(show_recent, |el| {
+                el.child(div().w(px(76.0)).flex_shrink_0().child("最近使用"))
+            })
+            .child(
+                div()
+                    .w(px(116.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child("操作"),
+            );
+
+        let total = snap.visible_hosts.len();
+        let rows: Vec<AnyElement> = snap
+            .visible_hosts
+            .iter()
+            .enumerate()
+            .map(|(i, host)| {
+                self.render_table_row(
+                    i,
+                    i + 1 == total,
+                    host,
+                    snap,
+                    show_proto,
+                    show_group,
+                    show_recent,
+                    cx,
+                )
                 .into_any_element()
             })
-            .chain([ui::primary_icon_btn(
-                theme,
-                "hosts-new",
-                Icons::PLUS,
-                "新建主机",
-                cx.listener(|this, _, _, cx| this.ssh_manager_new_host(cx)),
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded(px(10.0))
+            .bg(theme.card_bg)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .shadow(theme.card_shadow())
+            .overflow_hidden()
+            .child(header)
+            .children(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_table_row(
+        &self,
+        i: usize,
+        is_last: bool,
+        host: &SshHostProfile,
+        snap: &HostPageSnapshot,
+        show_proto: bool,
+        show_group: bool,
+        show_recent: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let is_live = snap.live_ids.contains(&host.id);
+        let is_rdp = host.protocol == HostProtocol::Rdp;
+        let is_own = can_be_picked(host);
+        let is_picking = self.is_picking();
+        let is_ticked = is_picking && state.picks.has(&host.id);
+        let is_chosen = !is_picking
+            && state.pane != HostPane::Closed
+            && state.selected_id.as_deref() == Some(host.id.as_str());
+        let has_menu = self.has_host_menu(&host.id);
+        let is_prod = is_profile_production(host, &snap.prod_groups);
+        let tunnel_count = snap.tunnels_by_host.get(&host.id).copied().unwrap_or(0);
+        let recent_text = state
+            .last_visit_of(host)
+            .map(|ts| format_relative_visit(ts, snap.now_ts))
+            .unwrap_or_else(|| "—".into());
+
+        let hover: SharedString = format!("va-row-{i}").into();
+        let group_hex = snap
+            .group_colors
+            .get(&host.group)
+            .map(String::as_str)
+            .unwrap_or("#268bd2");
+        let group_leaf = display_group_leaf(&host.group);
+
+        let status_dot = ui::dot(
+            6.5,
+            if is_live {
+                theme.accent_green
+            } else {
+                theme.border_strong
+            },
+        );
+        let leading: AnyElement = if is_own {
+            let pick_host = host.clone();
+            self.tickable(
+                ("va-row-tick", i),
+                hover.clone(),
+                status_dot,
+                ui::checkbox(theme, is_ticked),
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.leave_side_inputs(cx);
+                    match ev.modifiers.shift {
+                        true => {
+                            this.pick_with_click(&pick_host, &ev.modifiers, cx);
+                        }
+                        false => this.toggle_pick(&pick_host, cx),
+                    }
+                }),
             )
-            .into_any_element()])
-            .collect()
+            .into_any_element()
+        } else {
+            status_dot.into_any_element()
+        };
+
+        let fav_id = host.id.clone();
+        let is_fav = host.favorite;
+        let star_btn = div()
+            .id(("va-row-fav", i))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(24.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.hover_bg))
+            .tooltip(make_tooltip(
+                if is_fav {
+                    "取消收藏"
+                } else {
+                    "加入常用收藏"
+                },
+                theme,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_host_favorite(&fav_id, cx);
+                }),
+            )
+            .child(
+                div()
+                    .when(!is_fav, |el| {
+                        el.opacity(0.38)
+                            .group_hover(hover.clone(), |s| s.opacity(1.0))
+                    })
+                    .child(icon(
+                        if is_fav {
+                            Icons::STAR_FILLED
+                        } else {
+                            Icons::STAR
+                        },
+                        px(13.0),
+                        if is_fav {
+                            star_gold(theme)
+                        } else {
+                            theme.text_muted
+                        },
+                    )),
+            );
+
+        let pressed = host.clone();
+        let menu_host = host.clone();
+        let copy_addr = host.host.clone();
+        let files_host = host.clone();
+        let connect_host = host.clone();
+        let connect_hover: SharedString = format!("va-row-connect-{i}").into();
+
+        div()
+            .id(("va-row", i))
+            .group(hover.clone())
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(40.0))
+            .px(px(12.0))
+            .cursor_pointer()
+            .when(!is_last, |el| {
+                el.border_b_1().border_color(theme.border_subtle)
+            })
+            .map(|el| {
+                if is_ticked || is_chosen {
+                    el.bg(theme.chosen_bg)
+                } else if has_menu {
+                    el.bg(theme.hover_bg)
+                } else {
+                    el.hover(move |s| s.bg(theme.hover_bg))
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.leave_side_inputs(cx);
+                    if this.pick_with_click(&pressed, &ev.modifiers, cx) {
+                        return;
+                    }
+                    if ev.click_count == 2 {
+                        this.connect_from_page(pressed.clone(), cx);
+                    } else {
+                        this.ssh_manager.picks.go_on_from(&pressed.id);
+                        this.ssh_manager_select_host(pressed.clone(), cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev, _, cx| this.open_host_menu(&menu_host, ev, cx)),
+            )
+            .child(star_btn)
+            // Name + status + prod/tunnel badges
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .flex_1()
+                    .min_w(px(130.0))
+                    .child(leading)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_command)
+                            .child(host.name.clone()),
+                    )
+                    .when(is_prod, |el| el.child(ui::production_tag(theme)))
+                    .when(tunnel_count > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(2.5))
+                                .px(px(4.5))
+                                .rounded(px(3.5))
+                                .bg(theme.accent_green.opacity(0.14))
+                                .text_size(px(10.0))
+                                .text_color(theme.accent_green)
+                                .child(icon(Icons::LINK, px(9.5), theme.accent_green))
+                                .child(tunnel_count.to_string()),
+                        )
+                    }),
+            )
+            // Monospace address
+            .child(
+                div()
+                    .w(px(210.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .font_family(self.settings.font_family.clone())
+                    .text_size(px(11.5))
+                    .text_color(theme.text_secondary)
+                    .child(host.display_address()),
+            )
+            // Protocol
+            .when(show_proto, |el| {
+                el.child(
+                    div()
+                        .w(px(74.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(protocol_chip(theme, host)),
+                )
+            })
+            // Group
+            .when(show_group, |el| {
+                el.child(
+                    div()
+                        .w(px(130.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .child(ui::dot(6.0, rgb(parse_hex_rgb(group_hex, 0x268bd2))))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_secondary)
+                                .child(group_leaf),
+                        ),
+                )
+            })
+            // Recent
+            .when(show_recent, |el| {
+                el.child(
+                    div()
+                        .w(px(76.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(recent_text),
+                )
+            })
+            // Quick Actions
+            .child(
+                div()
+                    .w(px(116.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(3.0))
+                    .when(!is_picking, |el| {
+                        el.child(ui::icon_btn(
+                            theme,
+                            format!("va-row-copy-{i}"),
+                            Icons::COPY,
+                            "复制地址",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_text(copy_addr.clone(), "已复制地址", cx);
+                            }),
+                        ))
+                        .when(!is_rdp, |el| {
+                            el.child(ui::icon_btn(
+                                theme,
+                                format!("va-row-sftp-{i}"),
+                                Icons::FOLDER,
+                                "打开 SFTP 文件",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_files_of(files_host.clone(), cx);
+                                }),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .id(("va-row-connect", i))
+                                .group(connect_hover.clone())
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(4.0))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .bg(theme.chosen_bg)
+                                .hover(move |s| s.bg(theme.accent_fill))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.connect_from_page(connect_host.clone(), cx);
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .data(Icons::PLAY)
+                                        .size(px(10.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme.chosen_text)
+                                        .group_hover(connect_hover.clone(), move |s| {
+                                            s.text_color(theme.accent_fg)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.chosen_text)
+                                        .group_hover(connect_hover, move |s| {
+                                            s.text_color(theme.accent_fg)
+                                        })
+                                        .child("连接"),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_workspace_empty(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let state = &self.ssh_manager;
+        let searching = !state.search.trim().is_empty();
+        let proto_filtered = state.proto_filter != HostProtoFilter::All;
+
+        let (title, hint, action): (&'static str, &'static str, Option<AnyElement>) = if searching {
+            (
+                "没有找到匹配的主机",
+                "换个关键词试试，或清空搜索查看当前分组",
+                Some(
+                    ui::secondary_btn(
+                        theme,
+                        "empty-clear-search",
+                        "清除搜索",
+                        cx.listener(|this, _, _, cx| {
+                            this.ssh_manager.search.clear();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                ),
+            )
+        } else if proto_filtered {
+            (
+                "当前协议筛选下没有主机",
+                "点击下方按钮切换回全部协议",
+                Some(
+                    ui::secondary_btn(
+                        theme,
+                        "empty-reset-proto",
+                        "显示全部协议",
+                        cx.listener(|this, _, _, cx| {
+                            this.ssh_manager.proto_filter = HostProtoFilter::All;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                ),
+            )
+        } else {
+            match &state.scope {
+                HostScope::Favorites => (
+                    "还没有收藏主机",
+                    "点击任意主机卡片右上角的星标，即可加入常用收藏",
+                    Some(
+                        ui::secondary_btn(
+                            theme,
+                            "empty-goto-all",
+                            "浏览全部主机",
+                            cx.listener(|this, _, _, cx| {
+                                this.ssh_manager.scope = HostScope::All;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    ),
+                ),
+                HostScope::Online => (
+                    "当前没有已连接的主机",
+                    "连接任意 SSH 主机后，会在这里实时显示在线会话",
+                    None,
+                ),
+                HostScope::Recent => (
+                    "还没有最近连接记录",
+                    "连接过的主机会自动按最近使用时间排列在这里",
+                    None,
+                ),
+                HostScope::SshConfig => (
+                    "~/.ssh/config 里没有主机",
+                    "编辑本机 OpenSSH 配置后点击重新读取",
+                    Some(
+                        ui::secondary_icon_btn(
+                            theme,
+                            "empty-reload-config",
+                            Icons::REFRESH,
+                            "重新读取",
+                            cx.listener(|this, _, _, cx| {
+                                this.host_store.write().reload_ssh_config();
+                                this.show_toast("已重新读取 ~/.ssh/config", cx);
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    ),
+                ),
+                HostScope::Group(group) => {
+                    let target = group.clone();
+                    (
+                        "这个分组还没有主机",
+                        "可以直接在当前分组里新建一台主机",
+                        Some(
+                            ui::primary_icon_btn(
+                                theme,
+                                "empty-new-in-group",
+                                Icons::PLUS,
+                                "新建主机",
+                                cx.listener(move |this, _, _, cx| {
+                                    this.new_host_in_group(&target, cx);
+                                }),
+                            )
+                            .into_any_element(),
+                        ),
+                    )
+                }
+                HostScope::All => (
+                    "还没有主机",
+                    "新建第一台主机，或从管理菜单导入 JSON / SSH Config",
+                    Some(
+                        ui::primary_icon_btn(
+                            theme,
+                            "empty-new-first-host",
+                            Icons::PLUS,
+                            "新建主机",
+                            cx.listener(|this, _, _, cx| this.ssh_manager_new_host(cx)),
+                        )
+                        .into_any_element(),
+                    ),
+                ),
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pt(px(84.0))
+            .gap(px(8.0))
+            .child(ui::empty_state(theme, title, hint))
+            .children(action)
     }
 
     /// How an import, an export or something with a group went.
@@ -225,7 +2137,7 @@ impl WorkspaceView {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .px(px(self.pane_padding()))
+                .px(px(20.0))
                 .py(px(7.0))
                 .cursor_pointer()
                 .bg(bg)
@@ -245,12 +2157,8 @@ impl WorkspaceView {
         )
     }
 
-    fn pane_padding(&self) -> f32 {
-        if self.is_narrow() { 16.0 } else { 32.0 }
-    }
-
     // ---------------------------------------------------------------------------------------------
-    // The chosen host
+    // Slide-Over Detail / Edit Drawer
     // ---------------------------------------------------------------------------------------------
 
     fn render_host_drawer(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -269,7 +2177,6 @@ impl WorkspaceView {
     }
 
     fn render_host_pane(&self, in_drawer: bool, cx: &mut Context<Self>) -> Div {
-        let theme = self.theme;
         let state = &self.ssh_manager;
         let host = self.chosen_host();
         let pane = match (state.pane, &host) {
@@ -280,18 +2187,9 @@ impl WorkspaceView {
         let content = match (pane, &host) {
             (HostPane::Info, Some(host)) => self.render_host_info(host, in_drawer, cx),
             (HostPane::Form, _) => self.render_host_form(in_drawer, cx),
-            _ => vec![
-                div()
-                    .pt(px(180.0))
-                    .child(ui::empty_state(
-                        theme,
-                        "在左边选一台主机",
-                        "或者点分组右侧的加号，在那个分组里新建",
-                    ))
-                    .into_any_element(),
-            ],
+            _ => Vec::new(),
         };
-        let padding = if in_drawer { 20.0 } else { self.pane_padding() };
+        let padding = if in_drawer { 20.0 } else { 28.0 };
         div()
             .flex()
             .flex_col()
@@ -306,7 +2204,7 @@ impl WorkspaceView {
                     .overflow_y_scroll()
                     .track_scroll(&self.ssh_mgr_scroll_handle)
                     .px(px(padding))
-                    .py(px(if in_drawer { 18.0 } else { 24.0 }))
+                    .py(px(18.0))
                     .child(
                         div()
                             .flex()
@@ -314,7 +2212,7 @@ impl WorkspaceView {
                             .w_full()
                             .max_w(px(CONTENT_W))
                             .mx_auto()
-                            .gap(px(if in_drawer { 12.0 } else { 16.0 }))
+                            .gap(px(12.0))
                             .children(content),
                     ),
             )
@@ -356,6 +2254,49 @@ impl WorkspaceView {
         let is_rdp = host.protocol == HostProtocol::Rdp;
         let is_production = self.host_store.read().is_host_production(host);
         let (files, edited, connected) = (host.clone(), host.clone(), host.clone());
+        let fav_id = host.id.clone();
+        let is_fav = host.favorite;
+        let copy_addr = host.host.clone();
+
+        let fav_btn = div()
+            .id("drawer-host-fav")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(24.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(theme.hover_bg))
+            .tooltip(make_tooltip(
+                if is_fav {
+                    "取消收藏"
+                } else {
+                    "加入常用收藏"
+                },
+                theme,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_host_favorite(&fav_id, cx);
+                }),
+            )
+            .child(icon(
+                if is_fav {
+                    Icons::STAR_FILLED
+                } else {
+                    Icons::STAR
+                },
+                px(14.0),
+                if is_fav {
+                    star_gold(theme)
+                } else {
+                    theme.text_muted
+                },
+            ));
+
         let name = div()
             .flex_1()
             .min_w_0()
@@ -363,16 +2304,17 @@ impl WorkspaceView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(6.0))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(17.0))
+                            .text_size(px(16.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_command)
                             .child(host.name.clone()),
                     )
+                    .child(fav_btn)
                     .when(is_production, |el| el.child(ui::production_tag(theme)))
                     .children(host_badge(theme, host))
                     .when(self.is_host_live(&host.id), |el| {
@@ -383,7 +2325,7 @@ impl WorkspaceView {
                                 .items_center()
                                 .gap(px(5.0))
                                 .text_size(px(11.0))
-                                .text_color(theme.text_secondary)
+                                .text_color(theme.accent_green)
                                 .child(ui::dot(6.0, theme.accent_green))
                                 .child("已连接"),
                         )
@@ -391,14 +2333,34 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .truncate()
-                    .font_family(mono)
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(host.display_address()),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(host.display_address()),
+                    )
+                    .child(ui::icon_btn(
+                        theme,
+                        "drawer-copy-addr",
+                        Icons::COPY,
+                        "复制地址",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_text(copy_addr.clone(), "已复制地址", cx);
+                        }),
+                    )),
             );
         let buttons = div()
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .gap_2()
@@ -407,7 +2369,7 @@ impl WorkspaceView {
                     theme,
                     "host-files",
                     Icons::FOLDER,
-                    "SFTP 文件",
+                    "SFTP",
                     cx.listener(move |this, _, _, cx| this.open_files_of(files.clone(), cx)),
                 ))
             })
@@ -426,35 +2388,24 @@ impl WorkspaceView {
                 "连接",
                 cx.listener(move |this, _, _, cx| this.connect_from_page(connected.clone(), cx)),
             ));
-        let is_tight = in_drawer || self.is_narrow();
-        let header = match is_tight {
-            true => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .child(name)
-                        .when(in_drawer, |el| el.child(self.close_drawer_btn(cx))),
-                )
-                .child(buttons),
-            false => div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(name)
-                .child(buttons),
-        };
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(name)
+                    .when(in_drawer, |el| el.child(self.close_drawer_btn(cx))),
+            )
+            .child(buttons);
         let result = self.render_form_message();
 
         let mut parts = vec![header.into_any_element()];
         parts.extend(result.map(IntoElement::into_any_element));
-        parts.push(
-            self.render_host_facts(host, if is_tight { 2 } else { 4 })
-                .into_any_element(),
-        );
+        parts.push(self.render_host_facts(host, 2).into_any_element());
         if !is_rdp {
             parts.push(self.render_host_forwards(host, cx).into_any_element());
         }
@@ -1695,7 +3646,9 @@ impl WorkspaceView {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.ssh_manager.search_focused = false;
+                    this.ssh_manager.group_filter_focused = false;
                     this.ssh_manager.new_group_open = false;
+                    this.ssh_manager.tools_menu_open = false;
                     this.ssh_manager.form.focused = field;
                     cx.notify();
                 }),
@@ -1792,4 +3745,317 @@ fn folded() -> Div {
         .gap(px(10.0))
         .pt(px(2.0))
         .pb(px(14.0))
+}
+
+fn view_mode_btn(
+    theme: Theme,
+    id: &'static str,
+    svg_data: &'static [u8],
+    tooltip: &'static str,
+    chosen: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(30.0))
+        .h_full()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .tooltip(make_tooltip(tooltip, theme))
+        .map(|el| match chosen {
+            true => el.bg(theme.active_tab_bg).shadow(theme.card_shadow()),
+            false => el.hover(move |s| s.bg(theme.hover_bg)),
+        })
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(icon(
+            svg_data,
+            px(13.5),
+            if chosen {
+                theme.text_command
+            } else {
+                theme.text_secondary
+            },
+        ))
+}
+
+fn protocol_chip(theme: Theme, host: &SshHostProfile) -> Div {
+    if let Some(badge) = host_badge(theme, host) {
+        return badge;
+    }
+    ui::tag("SSH", theme.surface_elevated, theme.text_muted)
+}
+
+/// Consistent warm amber-gold star color across all Light and Dark themes (independent of ANSI
+/// yellow terminal text adjustments such as dark ochre in GitHub Light).
+pub(crate) fn star_gold(theme: Theme) -> gpui::Hsla {
+    if theme.is_light {
+        rgb(0xe5a00d).into()
+    } else {
+        rgb(0xfbbf24).into()
+    }
+}
+
+fn display_group_leaf(group: &str) -> String {
+    if group == SSH_CONFIG_GROUP {
+        "ssh config".into()
+    } else {
+        group.rsplit('/').next().unwrap_or(group).to_string()
+    }
+}
+
+fn is_profile_production(profile: &SshHostProfile, prod_groups: &HashSet<String>) -> bool {
+    if prod_groups
+        .iter()
+        .any(|pg| group_matches_tree(&profile.group, pg))
+    {
+        return true;
+    }
+    let g = profile.group.to_lowercase();
+    if g.contains("生产") || g.split('/').any(|seg| seg == "prod" || seg == "production") {
+        return true;
+    }
+    profile
+        .tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("prod") || t.contains("生产"))
+}
+
+/// Filter and sort hosts for the Variant A Host Manager workspace.
+/// When the search box is non-empty, search runs globally across all groups so hosts are never
+/// hidden behind an unrelated selected group.
+fn ssh_page_visible_hosts_from(
+    all: &[SshHostProfile],
+    state: &SshManagerState,
+    live: &HashSet<String>,
+) -> Vec<SshHostProfile> {
+    let q = state.search.trim().to_lowercase();
+    let mut hosts: Vec<SshHostProfile> = all
+        .iter()
+        .filter(|h| state.proto_filter.matches(h))
+        .filter(|h| {
+            if !q.is_empty() {
+                return [
+                    h.name.as_str(),
+                    h.host.as_str(),
+                    h.user.as_str(),
+                    h.group.as_str(),
+                    h.notes.as_str(),
+                ]
+                .into_iter()
+                .chain(h.target_asset.as_deref())
+                .chain(h.tags.iter().map(String::as_str))
+                .any(|field| field.to_lowercase().contains(&q));
+            }
+            match &state.scope {
+                HostScope::All => true,
+                HostScope::Online => live.contains(&h.id),
+                HostScope::Favorites => h.favorite,
+                HostScope::Recent => state.last_visit_of(h).is_some(),
+                HostScope::SshConfig => h.from_ssh_config,
+                HostScope::Group(name) => group_matches_tree(&h.group, name),
+            }
+        })
+        .cloned()
+        .collect();
+
+    hosts.sort_by(|a, b| match state.sort {
+        HostSort::Name => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| compare_host_ip(&a.host, &b.host)),
+        HostSort::Ip => compare_host_ip(&a.host, &b.host)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        HostSort::Recent => {
+            if q.is_empty() && state.scope == HostScope::Recent {
+                let va = state.last_visit_of(a).unwrap_or(0);
+                let vb = state.last_visit_of(b).unwrap_or(0);
+                vb.cmp(&va)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            } else {
+                let fav_ord = b.favorite.cmp(&a.favorite);
+                let live_ord = live.contains(&b.id).cmp(&live.contains(&a.id));
+                let visit_ord = state
+                    .last_visit_of(b)
+                    .unwrap_or(0)
+                    .cmp(&state.last_visit_of(a).unwrap_or(0));
+                fav_ord
+                    .then(live_ord)
+                    .then(visit_ord)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
+        }
+    });
+    hosts
+}
+
+/// Filter the left sidebar group tree while preserving ancestors of matching subgroups and
+/// respecting fold state when unfiltered. Returns `(group, has_children)`.
+fn visible_nav_groups(
+    groups: &[SshHostGroup],
+    query: &str,
+    folded: &HashSet<String>,
+) -> Vec<(SshHostGroup, bool)> {
+    let q = query.trim().to_lowercase();
+    let has_child = |parent: &str| {
+        let prefix = format!("{parent}/");
+        groups.iter().any(|g| g.name.starts_with(&prefix))
+    };
+
+    if q.is_empty() {
+        let is_folded_away = |name: &str| {
+            std::iter::successors(name.rsplit_once('/'), |(parent, _)| parent.rsplit_once('/'))
+                .any(|(parent, _)| folded.contains(parent))
+        };
+        return groups
+            .iter()
+            .filter(|g| !is_folded_away(&g.name))
+            .map(|g| (g.clone(), has_child(&g.name)))
+            .collect();
+    }
+
+    let mut keep: HashSet<&str> = HashSet::new();
+    for g in groups {
+        if g.name.to_lowercase().contains(&q) || g.leaf_name().to_lowercase().contains(&q) {
+            keep.insert(g.name.as_str());
+            let mut cur = g.name.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                keep.insert(parent);
+                cur = parent;
+            }
+        }
+    }
+    groups
+        .iter()
+        .filter(|g| keep.contains(g.name.as_str()))
+        .map(|g| (g.clone(), has_child(&g.name)))
+        .collect()
+}
+
+/// Natural IPv4 comparison (`192.168.1.2 < 192.168.1.10`) with lexical fallback for hostnames.
+fn compare_host_ip(a: &str, b: &str) -> Ordering {
+    match (a.trim().parse::<Ipv4Addr>(), b.trim().parse::<Ipv4Addr>()) {
+        (Ok(ia), Ok(ib)) => ia.octets().cmp(&ib.octets()),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.to_lowercase().cmp(&b.to_lowercase()),
+    }
+}
+
+fn format_relative_visit(unix_ts: i64, now_ts: i64) -> String {
+    let diff = (now_ts - unix_ts).max(0);
+    if diff < 60 {
+        "刚刚".into()
+    } else if diff < 3_600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} 小时前", diff / 3_600)
+    } else if diff < 86_400 * 30 {
+        format!("{} 天前", diff / 86_400)
+    } else {
+        format!("{} 个月前", diff / (86_400 * 30))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_host(id: &str, name: &str, ip: &str, group: &str) -> SshHostProfile {
+        let mut h = SshHostProfile::new(name, ip, "root");
+        h.id = id.into();
+        h.group = group.into();
+        h
+    }
+
+    #[test]
+    fn global_search_searches_across_all_groups() {
+        let mut state = SshManagerState::new(true);
+        state.scope = HostScope::Group("IT 基础设施所需".into());
+        state.search = "152.242".into();
+
+        let hosts = vec![
+            mk_host("1", "k8s-master-01", "10.0.1.10", "IT 基础设施所需"),
+            mk_host("2", "ECM-prod", "192.168.152.242", "ECM"),
+        ];
+        let res = ssh_page_visible_hosts_from(&hosts, &state, &HashSet::new());
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "2");
+    }
+
+    #[test]
+    fn favorites_and_online_and_recent_scopes_and_sort_order() {
+        let mut state = SshManagerState::new(true);
+        let mut h1 = mk_host("1", "alpha", "192.168.1.10", "ECM");
+        h1.favorite = true;
+        let h2 = mk_host("2", "beta", "192.168.1.2", "ECM");
+        let mut h3 = mk_host("3", "gamma", "10.0.0.5", "leoch");
+        h3.protocol = HostProtocol::Rdp;
+        state.host_visits.insert("2".into(), 2_000);
+        state.host_visits.insert("3".into(), 3_000);
+
+        let all = vec![h1, h2, h3];
+        let live = HashSet::from(["2".to_string()]);
+
+        // Default Recent sort in All scope: Favorite -> Online -> Recent -> Name
+        let ordered = ssh_page_visible_hosts_from(&all, &state, &live);
+        assert_eq!(
+            ordered.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["1", "2", "3"]
+        );
+
+        // Favorites scope
+        state.scope = HostScope::Favorites;
+        let favs = ssh_page_visible_hosts_from(&all, &state, &live);
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].id, "1");
+
+        // Recent scope strictly newest first
+        state.scope = HostScope::Recent;
+        let recent = ssh_page_visible_hosts_from(&all, &state, &live);
+        assert_eq!(
+            recent.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["3", "2"]
+        );
+
+        // Natural IP sort
+        state.scope = HostScope::All;
+        state.sort = HostSort::Ip;
+        let by_ip = ssh_page_visible_hosts_from(&all, &state, &live);
+        assert_eq!(
+            by_ip.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["3", "2", "1"]
+        );
+
+        // Protocol filter RDP
+        state.proto_filter = HostProtoFilter::Rdp;
+        let rdp = ssh_page_visible_hosts_from(&all, &state, &live);
+        assert_eq!(rdp.len(), 1);
+        assert_eq!(rdp[0].id, "3");
+    }
+
+    #[test]
+    fn nav_group_filter_keeps_parent_ancestors_visible() {
+        let groups = vec![
+            SshHostGroup::new("生产环境", "#dc322f", true),
+            SshHostGroup::new("生产环境/华东集群", "#dc322f", true),
+            SshHostGroup::new("测试", "#268bd2", false),
+        ];
+        let matched = visible_nav_groups(&groups, "华东", &HashSet::new());
+        let names: Vec<&str> = matched.iter().map(|(g, _)| g.name.as_str()).collect();
+        assert_eq!(names, vec!["生产环境", "生产环境/华东集群"]);
+        assert!(matched[0].1);
+        assert!(!matched[1].1);
+    }
+
+    #[test]
+    fn relative_visit_labels_are_clean() {
+        assert_eq!(format_relative_visit(1_000, 1_030), "刚刚");
+        assert_eq!(format_relative_visit(1_000, 1_300), "5 分钟前");
+        assert_eq!(format_relative_visit(1_000, 8_200), "2 小时前");
+        assert_eq!(format_relative_visit(1_000, 1_000 + 3 * 86_400), "3 天前");
+    }
 }

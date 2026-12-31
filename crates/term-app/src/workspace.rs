@@ -306,8 +306,6 @@ pub struct WorkspaceView {
     pub show_ssh_sidebar: bool,
     /// This edge follows the pointer.
     pub dragging_edge: Option<ListEdge>,
-    /// When the list of hosts was last enlarged or made small.
-    pub hosts_resized_at: Option<Instant>,
     /// The host whose files are to be shown as soon as it is connected.
     pub files_wanted_for: Option<String>,
     /// An upload to go on with as soon as its host is connected.
@@ -640,7 +638,6 @@ impl WorkspaceView {
             window_h: f32::from(window.viewport_size().height),
             show_ssh_sidebar: initial_show_ssh_sidebar,
             dragging_edge: None,
-            hosts_resized_at: None,
             files_wanted_for: None,
             upload_wanted: None,
             start_pages: HashMap::new(),
@@ -823,9 +820,15 @@ impl WorkspaceView {
                     view.open_settings_tab(Some(SettingsCategory::Updates), cx);
                     view.check_for_updates(true, cx);
                 }
-                "ssh" | "ssh:bottom" => {
+                "ssh" | "ssh:bottom" | "ssh:drawer" | "ssh:table" => {
                     view.open_ssh_manager_page(None, cx);
-                    if dev_page == "ssh:bottom" {
+                    if dev_page == "ssh:drawer"
+                        && let Some(first) = view.ssh_page_visible_hosts().into_iter().next()
+                    {
+                        view.ssh_manager_select_host(first, cx);
+                    } else if dev_page == "ssh:table" {
+                        view.ssh_manager.view_mode = crate::modals::HostViewMode::Table;
+                    } else if dev_page == "ssh:bottom" {
                         view.ssh_mgr_scroll_handle
                             .set_offset(gpui::point(px(0.0), px(-900.0)));
                     }
@@ -1231,6 +1234,7 @@ impl WorkspaceView {
             return;
         }
         if profile.protocol == HostProtocol::Rdp {
+            self.note_host_visit_cached(&profile);
             self.start_rdp_connect(profile, runtime_password, cx);
             return;
         }
@@ -1250,6 +1254,7 @@ impl WorkspaceView {
             return;
         }
 
+        self.note_host_visit_cached(&profile);
         let endpoint = format!("{}@{}:{}", profile.user, profile.host, profile.port);
         let detail = if profile.proxy_jump.is_some() {
             "正在经由跳板机建立 SSH 连接…".to_string()
@@ -2225,27 +2230,67 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.leave_side_inputs(cx);
+        self.refresh_host_visits();
         self.ssh_manager.notice = None;
         self.ssh_manager.picks.clear();
+        self.ssh_manager.tools_menu_open = false;
         match editing {
             Some(host) => self.edit_host(host, None, cx),
-            None => self.choose_some_host(cx),
+            None => {
+                if self.ssh_manager.pane != HostPane::Form {
+                    self.ssh_manager.pane = HostPane::Closed;
+                }
+            }
         }
         self.open_page_tab(PageTabKind::SshManager, cx);
     }
 
-    /// The page has a host to show: the one that the session in front is on, or the first.
-    fn choose_some_host(&mut self, cx: &mut Context<Self>) {
-        let state = &self.ssh_manager;
-        if state.enlarged || state.pane != HostPane::Closed {
-            return;
+    /// Refresh the cached host visit timestamps from SQLite once (never called during render).
+    pub(crate) fn refresh_host_visits(&mut self) {
+        let mut visits = HashMap::new();
+        for (name, visit) in self.history.last_commands() {
+            visits.insert(name, visit.at);
         }
-        let hosts = self.host_store.read().all_hosts();
-        let in_front = self.active_tab().and_then(|tab| tab.ssh_profile.as_ref());
-        let chosen = in_front.and_then(|front| hosts.iter().find(|host| host.id == front.id));
-        match chosen.or(hosts.first()).cloned() {
-            Some(host) => self.ssh_manager_select_host(host, cx),
-            None => self.ssh_manager_new_host(cx),
+        for (id, visit) in self.history.visits() {
+            visits
+                .entry(id)
+                .and_modify(|at| *at = (*at).max(visit.at))
+                .or_insert(visit.at);
+        }
+        self.ssh_manager.host_visits = visits;
+    }
+
+    /// Record a connection timestamp in memory so "最近连接" updates immediately.
+    fn note_host_visit_cached(&mut self, profile: &SshHostProfile) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.ssh_manager.host_visits.insert(profile.id.clone(), now);
+        self.ssh_manager
+            .host_visits
+            .insert(profile.name.clone(), now);
+    }
+
+    /// Toggle persistent favorite star (`★`) on any saved or `~/.ssh/config` host.
+    pub fn toggle_host_favorite(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        let res = self.host_store.write().toggle_favorite(host_id);
+        match res {
+            Ok(now_fav) => {
+                if self.ssh_manager.form.editing_id.as_deref() == Some(host_id) {
+                    self.ssh_manager.form.favorite = now_fav;
+                    self.ssh_manager.opened_form.favorite = now_fav;
+                }
+                self.show_toast(
+                    if now_fav {
+                        "已加入常用收藏"
+                    } else {
+                        "已取消收藏"
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => self.show_toast(format!("保存收藏失败：{err}"), cx),
         }
     }
 
@@ -2254,9 +2299,6 @@ impl WorkspaceView {
         let form = HostFormState::new_empty(self.settings.ssh_auto_warpify);
         self.show_host(None, HostPane::Closed, form, cx);
         self.ssh_manager.previous_id = None;
-        if self.page == WorkspacePage::SshManager {
-            self.choose_some_host(cx);
-        }
     }
 
     /// Open the form for `host`, with one of its folded parts opened.
@@ -2282,57 +2324,19 @@ impl WorkspaceView {
 
     /// Leave the form without saving, back to what was there before.
     pub fn leave_host_form(&mut self, cx: &mut Context<Self>) {
-        if self.ssh_manager.form.editing_id.is_none() {
+        let was_editing = self.ssh_manager.form.editing_id.is_some();
+        if !was_editing {
             self.ssh_manager.selected_id = self.ssh_manager.previous_id.take();
         }
         match self.chosen_host() {
-            Some(host)
-                if self.ssh_manager.form.editing_id.is_some() || !self.ssh_manager.enlarged =>
-            {
+            Some(host) if was_editing => {
                 self.ssh_manager_select_host(host, cx);
             }
             _ => {
                 self.ssh_manager.pane = HostPane::Closed;
-                self.choose_some_host(cx);
             }
         }
         cx.notify();
-    }
-
-    /// Give the list of hosts all of the page, or only its left edge again.
-    pub fn toggle_enlarged_hosts(&mut self, cx: &mut Context<Self>) {
-        let state = &mut self.ssh_manager;
-        state.enlarged = !state.enlarged;
-        state.new_group_open = false;
-        self.hosts_resized_at = Some(Instant::now());
-        match (state.enlarged, state.pane) {
-            // First of all there are many hosts to be seen.
-            (true, HostPane::Info) => state.pane = HostPane::Closed,
-            (false, HostPane::Closed) if self.chosen_host().is_some() => {
-                self.ssh_manager.pane = HostPane::Info;
-            }
-            (false, HostPane::Closed) => self.choose_some_host(cx),
-            _ => {}
-        }
-        cx.notify();
-    }
-
-    /// How far the list of hosts has got on its way to its new size, from 0 to 1.
-    fn hosts_growth(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
-        const MILLIS: f32 = 220.0;
-        let since = self
-            .hosts_resized_at
-            .map(|at| at.elapsed().as_secs_f32() * 1000.0);
-        match since {
-            Some(ms) if ms < MILLIS && !cx.reduce_motion() => {
-                window.request_animation_frame();
-                1.0 - (1.0 - ms / MILLIS).powi(3)
-            }
-            _ => {
-                self.hosts_resized_at = None;
-                1.0
-            }
-        }
     }
 
     pub fn connect_from_page(&mut self, host: SshHostProfile, cx: &mut Context<Self>) {
@@ -2401,7 +2405,10 @@ impl WorkspaceView {
     }
 
     pub fn ssh_manager_new_host(&mut self, cx: &mut Context<Self>) {
-        let form = HostFormState::new_empty(self.settings.ssh_auto_warpify);
+        let mut form = HostFormState::new_empty(self.settings.ssh_auto_warpify);
+        if let crate::modals::HostScope::Group(group) = &self.ssh_manager.scope {
+            form.group = group.clone();
+        }
         self.show_host(None, HostPane::Form, form, cx);
         self.ssh_manager.picks.clear();
     }
@@ -2425,6 +2432,8 @@ impl WorkspaceView {
             state.previous_id = before;
         }
         state.search_focused = false;
+        state.group_filter_focused = false;
+        state.tools_menu_open = false;
         state.group_menu_open = false;
         state.open_part = None;
         state.testing_connection = false;
@@ -5475,14 +5484,25 @@ impl WorkspaceView {
         let state = &mut self.ssh_manager;
         if key == "escape" {
             self.ime_marked_text = None;
-            match state.pane {
-                _ if state.group_menu_open => state.group_menu_open = false,
-                HostPane::Info if state.enlarged => state.pane = HostPane::Closed,
-                HostPane::Form if state.form.has_changed_since(&state.opened_form) => {
-                    self.remind_to_save_host(cx);
+            if state.tools_menu_open {
+                state.tools_menu_open = false;
+            } else if state.new_group_open {
+                state.new_group_open = false;
+            } else if state.group_menu_open {
+                state.group_menu_open = false;
+            } else if state.search_focused {
+                state.search_focused = false;
+            } else if state.group_filter_focused {
+                state.group_filter_focused = false;
+            } else {
+                match state.pane {
+                    HostPane::Info => state.pane = HostPane::Closed,
+                    HostPane::Form if state.form.has_changed_since(&state.opened_form) => {
+                        self.remind_to_save_host(cx);
+                    }
+                    HostPane::Form => self.leave_host_form(cx),
+                    HostPane::Closed => {}
                 }
-                HostPane::Form => self.leave_host_form(cx),
-                HostPane::Info | HostPane::Closed => {}
             }
             cx.stop_propagation();
             cx.notify();
@@ -6043,10 +6063,7 @@ impl WorkspaceView {
                 self.render_terminal_page(window, cx).into_any_element()
             }
             WorkspacePage::Welcome => self.render_welcome_page(window, cx).into_any_element(),
-            WorkspacePage::SshManager => {
-                let grown = self.hosts_growth(window, cx);
-                self.render_ssh_manager_page(grown, cx).into_any_element()
-            }
+            WorkspacePage::SshManager => self.render_ssh_manager_page(cx).into_any_element(),
             WorkspacePage::Tunnels => self.render_tunnels_page(cx).into_any_element(),
             WorkspacePage::FleetRun => self.render_fleet_run_page(cx).into_any_element(),
             WorkspacePage::Settings => div()

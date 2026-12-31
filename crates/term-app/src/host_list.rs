@@ -25,7 +25,6 @@ use crate::workspace::WorkspaceView;
 const CARD_GAP: f32 = 6.0;
 /// A card gets no narrower than this as long as another one fits into its row.
 const CARD_MIN_W: f32 = 230.0;
-const LARGE_CARD_MIN_W: f32 = 290.0;
 const PADDING: f32 = 10.0;
 const INDENT: f32 = 15.0;
 pub(crate) const DEFAULT_GROUP: &str = "默认分组";
@@ -69,7 +68,6 @@ impl WorkspaceView {
     ) -> impl IntoElement + use<> {
         let theme = self.theme;
         let state = &self.ssh_manager;
-        let can_enlarge = self.page == WorkspacePage::SshManager;
         let footer = footer.or_else(|| self.render_picks_bar(false, cx));
         let groups = self.groups_on_view();
         let is_empty = groups.is_empty();
@@ -102,8 +100,7 @@ impl WorkspaceView {
                         div()
                             .flex()
                             .gap_2()
-                            .child(self.render_host_search(cx).flex_1())
-                            .when(can_enlarge, |el| el.child(self.render_enlarge_btn(cx))),
+                            .child(self.render_host_search(cx).flex_1()),
                     )
                     .child(
                         div()
@@ -143,54 +140,6 @@ impl WorkspaceView {
                 el.children(self.render_monitor_sheet(cx))
             })
             .child(self.render_list_edge(ListEdge::Hosts, cx))
-    }
-
-    /// The list when it fills the page, `width` wide.
-    pub(crate) fn render_enlarged_hosts(
-        &self,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let groups = self.groups_on_view();
-        let is_empty = groups.is_empty();
-        let rows = groups
-            .into_iter()
-            .enumerate()
-            .map(|(i, group)| {
-                self.render_large_group(i, group, width, cx)
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-        let theme = self.theme;
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w(px(width))
-            .h_full()
-            .child(
-                div()
-                    .id("host-wall")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .px(px(20.0))
-                    .pt(px(14.0))
-                    .pb(px(28.0))
-                    .children(rows)
-                    .when(is_empty, |el| el.child(self.render_no_hosts(cx))),
-            )
-            .children(self.render_picks_bar(true, cx).map(|bar| {
-                div()
-                    .flex_shrink_0()
-                    .px(px(20.0))
-                    .py(px(PADDING))
-                    .bg(theme.sidebar_bg)
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
-                    .child(bar)
-            }))
     }
 
     /// The groups in the order of their tree, without those below a folded one and those that have
@@ -253,6 +202,13 @@ impl WorkspaceView {
 
     /// The hosts that are on view, from the first to the last.
     pub(crate) fn hosts_in_order(&self) -> Vec<SshHostProfile> {
+        if self.page == WorkspacePage::SshManager {
+            return self
+                .ssh_page_visible_hosts()
+                .into_iter()
+                .filter(can_be_picked)
+                .collect();
+        }
         let groups = self.groups_on_view().into_iter();
         let hosts = groups.flat_map(|group| group.hosts);
         hosts.filter(can_be_picked).collect()
@@ -260,7 +216,7 @@ impl WorkspaceView {
 
     /// What `picture` stands for can be ticked: under the pointer, and as long as something is, there
     /// is a box in its place. Nothing else moves for that.
-    fn tickable(
+    pub(crate) fn tickable(
         &self,
         id: impl Into<ElementId>,
         hover: SharedString,
@@ -300,7 +256,11 @@ impl WorkspaceView {
         let store = self.host_store.read();
         let hosts = match self.ssh_manager.filter {
             SshListFilter::All => store.all_hosts(),
-            SshListFilter::Saved => store.saved_hosts().to_vec(),
+            SshListFilter::Favorites => store
+                .all_hosts()
+                .into_iter()
+                .filter(|h| h.favorite)
+                .collect(),
             SshListFilter::SshConfig => store.config_hosts().to_vec(),
         };
         let wanted = self.ssh_manager.search.trim().to_lowercase();
@@ -308,9 +268,10 @@ impl WorkspaceView {
         hosts
             .into_iter()
             .filter(|h| {
-                [&h.name, &h.host, &h.user, &h.group]
+                [&h.name, &h.host, &h.user, &h.group, &h.notes]
                     .into_iter()
                     .chain(&h.target_asset)
+                    .chain(&h.tags)
                     .any(|text| matches(text))
             })
             .collect()
@@ -321,12 +282,16 @@ impl WorkspaceView {
         let state = &self.ssh_manager;
         let is_searching = !state.search.trim().is_empty();
         let from_config = state.filter == SshListFilter::SshConfig;
+        let favorites_only = state.filter == SshListFilter::Favorites;
         let has_any = !self.host_store.read().all_hosts().is_empty();
-        let empty = match (is_searching, from_config) {
-            (true, _) => ui::empty_state(theme, "没有匹配的主机", ""),
-            (false, true) => ui::empty_state(theme, "~/.ssh/config 里没有主机", ""),
-            (false, false) if has_any => ui::empty_state(theme, "还没有保存过主机", ""),
-            (false, false) => {
+        let empty = match (is_searching, from_config, favorites_only) {
+            (true, _, _) => ui::empty_state(theme, "没有匹配的主机", ""),
+            (false, true, _) => ui::empty_state(theme, "~/.ssh/config 里没有主机", ""),
+            (false, false, true) => {
+                ui::empty_state(theme, "还没有收藏主机", "在主机管理点击星标即可收藏")
+            }
+            (false, false, false) if has_any => ui::empty_state(theme, "还没有保存过主机", ""),
+            (false, false, false) => {
                 ui::empty_state(theme, "还没有主机", "先建一个，或者直接在终端里用 ssh 登录")
             }
         };
@@ -335,10 +300,10 @@ impl WorkspaceView {
             .flex_col()
             .items_center()
             .child(empty)
-            .map(|el| match (is_searching, from_config) {
-                (true, _) => el,
-                (false, true) => el.child(self.render_reload_btn(cx)),
-                (false, false) => el.child(ui::secondary_icon_btn(
+            .map(|el| match (is_searching, from_config, favorites_only) {
+                (true, _, _) | (false, false, true) => el,
+                (false, true, _) => el.child(self.render_reload_btn(cx)),
+                (false, false, false) => el.child(ui::secondary_icon_btn(
                     theme,
                     "first-host",
                     Icons::PLUS,
@@ -378,6 +343,8 @@ impl WorkspaceView {
                     this.ssh_agent_socket_focused = false;
                     this.audit_search_focused = false;
                     this.ssh_manager.new_group_open = false;
+                    this.ssh_manager.group_filter_focused = false;
+                    this.ssh_manager.tools_menu_open = false;
                     this.ssh_manager.search_focused = true;
                 }),
             )
@@ -419,24 +386,14 @@ impl WorkspaceView {
                 state.new_group_open = !state.new_group_open;
                 state.new_group_parent = None;
                 state.search_focused = false;
+                state.group_filter_focused = false;
+                state.tools_menu_open = false;
                 cx.notify();
             }),
         )
         .h(px(29.0))
         .rounded(ui::CONTROL_RADIUS)
         .text_color(self.theme.text_primary)
-    }
-
-    /// Makes the list as large as the page.
-    fn render_enlarge_btn(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        ui::square_btn(
-            self.theme,
-            "enlarge-hosts",
-            Icons::GROW,
-            self.theme.accent_warp,
-            "放大列表",
-            cx.listener(|this, _, _, cx| this.toggle_enlarged_hosts(cx)),
-        )
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -517,91 +474,6 @@ impl WorkspaceView {
                 el.child(
                     self.render_cards(i, on_view, cards_w, CARD_MIN_W, cx)
                         .ml(px(8.0)),
-                )
-            })
-    }
-
-    fn render_large_group(
-        &self,
-        i: usize,
-        on_view: GroupOnView,
-        list_w: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let theme = self.theme;
-        let group = &on_view.group;
-        let hover: SharedString = format!("host-group-{i}").into();
-        let is_picking = self.is_picking();
-        // The groups above it are named too, now that they are not shown as a tree.
-        let path = group.name.rsplit_once('/').map(|(above, _)| {
-            div()
-                .flex_shrink_0()
-                .text_color(theme.text_muted)
-                .child(format!("{} / ", above.replace('/', " / ")))
-        });
-        let own_count = match on_view.is_folded {
-            true => on_view.count,
-            false => on_view.hosts.len(),
-        };
-        let header = self
-            .group_header(i, &on_view, hover.clone(), cx)
-            .h(px(34.0))
-            .mx(px(-6.0))
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .children(path)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_command)
-                            .child(group.leaf_name().to_string()),
-                    ),
-            )
-            .when(group.is_production, |el| {
-                el.child(ui::production_tag(theme))
-            })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(format!("{own_count} 台")),
-            )
-            .child(div().flex_1())
-            .children((!is_picking).then(|| self.group_tools(i, &on_view, hover, cx)))
-            .children((group.name != SSH_CONFIG_GROUP && !is_picking).then(|| {
-                let name = group.name.clone();
-                ui::secondary_icon_btn(
-                    theme,
-                    format!("group-new-host-{i}"),
-                    Icons::PLUS,
-                    "新建主机",
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.new_host_in_group(&name, cx);
-                    }),
-                )
-                .h(px(27.0))
-                .px(px(10.0))
-                .text_size(px(11.0))
-            }));
-
-        let is_folded = on_view.is_folded;
-        div()
-            .flex()
-            .flex_col()
-            .pb(px(if is_folded { 4.0 } else { 14.0 }))
-            .child(header)
-            .when(!is_folded, |el| {
-                el.child(
-                    self.render_cards(i, on_view, list_w - 40.0, LARGE_CARD_MIN_W, cx)
-                        .mt(px(2.0)),
                 )
             })
     }
@@ -1009,10 +881,6 @@ impl WorkspaceView {
             .id(("host-card", i))
             .group(hover.clone())
             .cursor_pointer()
-            // On the page they lie on the ground that they have in the sidebar.
-            .when(on_page && state.enlarged, |el| {
-                el.bg(theme.card_bg).shadow(theme.card_shadow())
-            })
             .map(|el| match is_chosen {
                 _ if is_ticked => el.bg(theme.chosen_bg).border_color(theme.accent_warp),
                 true if on_page => el.bg(theme.card_bg).border_color(theme.accent_warp),
@@ -1063,6 +931,13 @@ impl WorkspaceView {
                                     .child(host.name.clone()),
                             )
                             .children(host_badge(theme, &host))
+                            .when(host.favorite, |el| {
+                                el.child(icon(
+                                    Icons::STAR_FILLED,
+                                    px(10.5),
+                                    crate::render_ssh_page::star_gold(theme),
+                                ))
+                            })
                             .when(is_live, |el| el.child(ui::dot(6.0, theme.accent_green))),
                     )
                     .child(

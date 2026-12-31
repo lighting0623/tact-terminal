@@ -374,23 +374,6 @@ pub fn secondary_icon_btn(
         .child(label.into())
 }
 
-/// The same with nothing but an icon, as wide as it is high.
-pub fn square_btn(
-    theme: Theme,
-    id: impl Into<SharedString>,
-    svg: &'static [u8],
-    color: Hsla,
-    tooltip: impl Into<SharedString>,
-    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    secondary_base(theme, id)
-        .w(CONTROL_H)
-        .px_0()
-        .tooltip(make_tooltip(tooltip, theme))
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(icon(svg, px(14.0), color))
-}
-
 /// Stops something, or opens the way to something destructive, which is asked about once more.
 pub fn red_btn(
     theme: Theme,

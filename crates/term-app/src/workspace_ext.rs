@@ -1193,6 +1193,9 @@ impl WorkspaceView {
             Ok(()) => {
                 // Expand ancestors so the newly created subgroup is immediately visible.
                 self.ssh_manager.unfold_ancestors(&full_name);
+                if self.page == crate::modals::WorkspacePage::SshManager {
+                    self.ssh_manager.scope = crate::modals::HostScope::Group(full_name.clone());
+                }
                 self.ssh_manager.new_group_open = false;
                 self.ssh_manager.new_group_parent = None;
                 self.ssh_manager.new_group_name.clear();
@@ -1218,6 +1221,8 @@ impl WorkspaceView {
         state.new_group_is_prod = parent.is_production;
         state.new_group_name.clear();
         state.search_focused = false;
+        state.group_filter_focused = false;
+        state.tools_menu_open = false;
         cx.notify();
     }
 

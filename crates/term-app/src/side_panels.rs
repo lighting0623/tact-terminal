@@ -247,13 +247,16 @@ impl WorkspaceView {
     pub fn is_searching_hosts(&self) -> bool {
         self.ssh_manager.search_focused
             && !self.ssh_manager.new_group_open
+            && !self.ssh_manager.group_filter_focused
             && self.hosts_sidebar_shown()
     }
 
     /// A click into the terminal takes the keyboard back from the inputs beside it.
     pub fn leave_side_inputs(&mut self, cx: &mut Context<Self>) {
         self.ssh_manager.search_focused = false;
+        self.ssh_manager.group_filter_focused = false;
         self.ssh_manager.new_group_open = false;
+        self.ssh_manager.tools_menu_open = false;
         if let Some(tab) = self.active_tab_mut() {
             tab.sftp_search_focused = false;
         }

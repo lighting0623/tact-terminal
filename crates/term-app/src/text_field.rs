@@ -56,6 +56,7 @@ pub enum Field {
     AuditQuery,
     FleetCommand,
     GroupName,
+    HostGroupFilter,
     HostQuery,
     HostForm(HostFormField),
     TunnelCenter(u8),
@@ -209,6 +210,9 @@ impl WorkspaceView {
         if self.hosts_sidebar_shown() && manager.new_group_open {
             return Some(Field::GroupName);
         }
+        if self.page == WorkspacePage::SshManager && manager.group_filter_focused {
+            return Some(Field::HostGroupFilter);
+        }
         if self.is_searching_hosts() {
             return Some(Field::HostQuery);
         }
@@ -295,6 +299,7 @@ impl WorkspaceView {
             Field::AuditQuery => Some(&mut self.audit_search),
             Field::FleetCommand => Some(&mut self.fleet.command),
             Field::GroupName => Some(&mut self.ssh_manager.new_group_name),
+            Field::HostGroupFilter => Some(&mut self.ssh_manager.group_filter),
             Field::HostQuery => Some(&mut self.ssh_manager.search),
             Field::HostForm(_) => Some(self.ssh_manager.form.active_field_mut()),
             Field::TunnelCenter(_) => Some(self.tunnel_center.active_field_mut()),

@@ -151,22 +151,104 @@ impl SettingsCategory {
 pub enum SshListFilter {
     #[default]
     All,
-    Saved,
+    Favorites,
     SshConfig,
 }
 
 impl SshListFilter {
     pub const ALL: [SshListFilter; 3] = [
         SshListFilter::All,
-        SshListFilter::Saved,
+        SshListFilter::Favorites,
         SshListFilter::SshConfig,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             SshListFilter::All => "全部",
-            SshListFilter::Saved => "已保存",
+            SshListFilter::Favorites => "收藏",
             SshListFilter::SshConfig => "ssh config",
+        }
+    }
+}
+
+/// View mode on the full Host Manager page (`WorkspacePage::SshManager`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HostViewMode {
+    #[default]
+    Cards,
+    Table,
+}
+
+/// Left-sidebar navigation scope on the Host Manager page.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum HostScope {
+    #[default]
+    All,
+    Online,
+    Favorites,
+    Recent,
+    SshConfig,
+    Group(String),
+}
+
+/// Protocol filter pills in the Host Manager toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HostProtoFilter {
+    #[default]
+    All,
+    Ssh,
+    Bastion,
+    Rdp,
+}
+
+impl HostProtoFilter {
+    pub const ALL: [HostProtoFilter; 4] = [
+        HostProtoFilter::All,
+        HostProtoFilter::Ssh,
+        HostProtoFilter::Bastion,
+        HostProtoFilter::Rdp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HostProtoFilter::All => "全部",
+            HostProtoFilter::Ssh => "SSH",
+            HostProtoFilter::Bastion => "堡垒机",
+            HostProtoFilter::Rdp => "RDP",
+        }
+    }
+
+    pub fn matches(self, host: &SshHostProfile) -> bool {
+        match self {
+            HostProtoFilter::All => true,
+            HostProtoFilter::Ssh => {
+                host.protocol == HostProtocol::Ssh && host.bastion_mode == BastionMode::Direct
+            }
+            HostProtoFilter::Bastion => {
+                host.protocol == HostProtocol::Ssh && host.bastion_mode != BastionMode::Direct
+            }
+            HostProtoFilter::Rdp => host.protocol == HostProtocol::Rdp,
+        }
+    }
+}
+
+/// Sorting mode for the Host Manager workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HostSort {
+    #[default]
+    Recent,
+    Name,
+    Ip,
+}
+
+impl HostSort {
+    pub const ALL: [HostSort; 3] = [HostSort::Recent, HostSort::Name, HostSort::Ip];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HostSort::Recent => "常用优先",
+            HostSort::Name => "名称",
+            HostSort::Ip => "IP",
         }
     }
 }
@@ -279,6 +361,7 @@ pub struct HostFormState {
     pub password: String,
     pub show_password: bool,
     pub auto_warpify: bool,
+    pub favorite: bool,
     pub port_forwards: Vec<PortForwardRule>,
     pub pf_kind: ForwardKind,
     pub pf_name: String,
@@ -333,6 +416,7 @@ impl HostFormState {
             password: String::new(),
             show_password: false,
             auto_warpify: default_auto_warpify,
+            favorite: false,
             port_forwards: Vec::new(),
             pf_kind: ForwardKind::Local,
             pf_name: String::new(),
@@ -389,6 +473,7 @@ impl HostFormState {
             password: String::new(),
             show_password: false,
             auto_warpify: p.auto_warpify,
+            favorite: p.favorite,
             port_forwards: p.port_forwards.clone(),
             pf_kind: ForwardKind::Local,
             pf_name: String::new(),
@@ -643,6 +728,7 @@ impl HostFormState {
         profile.port_forwards = self.port_forwards.clone();
         profile.notes = self.notes.trim().to_string();
         profile.auto_warpify = self.auto_warpify;
+        profile.favorite = self.favorite;
 
         let secret = (!self.password.is_empty()).then(|| self.password.clone());
         let totp =
@@ -703,6 +789,18 @@ pub struct SshManagerState {
     pub search: String,
     pub search_focused: bool,
     pub filter: SshListFilter,
+    pub view_mode: HostViewMode,
+    pub scope: HostScope,
+    pub proto_filter: HostProtoFilter,
+    pub sort: HostSort,
+    pub group_filter: String,
+    pub group_filter_focused: bool,
+    pub tools_menu_open: bool,
+    /// Cached last-visit unix timestamp per host ID or host name (refreshed on page open/connect,
+    /// never queried from SQLite during GPUI render frames).
+    pub host_visits: HashMap<String, i64>,
+    /// Parent groups collapsed in the left navigation tree of the Host Manager page.
+    pub nav_folded_groups: HashSet<String>,
     pub expanded_groups: HashSet<String>,
     pub search_collapsed: Option<(String, HashSet<String>)>,
     pub new_group_open: bool,
@@ -715,8 +813,6 @@ pub struct SshManagerState {
     pub selected_id: Option<String>,
     /// The one before it, to go back to when a new host is not made after all.
     pub previous_id: Option<String>,
-    /// The list fills the page, and what is chosen comes in from the side.
-    pub enlarged: bool,
     pub pane: HostPane,
     pub form: HostFormState,
     /// The form before anything was typed into it.
@@ -745,6 +841,15 @@ impl SshManagerState {
             search: String::new(),
             search_focused: false,
             filter: SshListFilter::All,
+            view_mode: HostViewMode::Cards,
+            scope: HostScope::All,
+            proto_filter: HostProtoFilter::All,
+            sort: HostSort::Recent,
+            group_filter: String::new(),
+            group_filter_focused: false,
+            tools_menu_open: false,
+            host_visits: HashMap::new(),
+            nav_folded_groups: HashSet::new(),
             expanded_groups: HashSet::new(),
             search_collapsed: None,
             new_group_open: false,
@@ -755,7 +860,6 @@ impl SshManagerState {
             picks: Picks::default(),
             selected_id: None,
             previous_id: None,
-            enlarged: false,
             pane: HostPane::Closed,
             form: HostFormState::new_empty(default_auto_warpify),
             opened_form: HostFormState::new_empty(default_auto_warpify),
@@ -770,7 +874,20 @@ impl SshManagerState {
 
     /// Whether only some of the hosts are on view.
     pub fn is_narrowed(&self) -> bool {
-        !self.search.trim().is_empty() || self.filter == SshListFilter::SshConfig
+        !self.search.trim().is_empty() || self.filter != SshListFilter::All
+    }
+
+    pub fn last_visit_of(&self, host: &SshHostProfile) -> Option<i64> {
+        self.host_visits
+            .get(&host.id)
+            .or_else(|| self.host_visits.get(&host.name))
+            .copied()
+    }
+
+    pub fn toggle_nav_group(&mut self, name: &str) {
+        if !self.nav_folded_groups.remove(name) {
+            self.nav_folded_groups.insert(name.to_string());
+        }
     }
 
     /// Groups default to folded unless explicitly expanded by the user.
@@ -852,6 +969,12 @@ impl SshManagerState {
                 .any(|deleted| term_ssh::group_matches_tree(name, deleted))
         };
         self.expanded_groups.retain(|name| !is_deleted(name));
+        self.nav_folded_groups.retain(|name| !is_deleted(name));
+        if let HostScope::Group(cur) = &self.scope
+            && is_deleted(cur)
+        {
+            self.scope = HostScope::All;
+        }
         if let Some((_, folded)) = &mut self.search_collapsed {
             folded.retain(|name| !is_deleted(name));
         }
