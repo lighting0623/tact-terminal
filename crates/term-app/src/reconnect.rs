@@ -137,7 +137,7 @@ impl WorkspaceView {
     pub fn handle_system_wake(&self) {
         self.shared.tunnel_daemon.notify_wake();
         let panes = self.tabs.iter().flat_map(|tab| &tab.panes);
-        for pane in panes.filter(|pane| pane.ssh_profile.is_some()) {
+        for pane in panes.filter(|pane| pane.session.is_native_ssh() && pane.ssh_profile.is_some()) {
             let session = Arc::clone(&pane.session);
             if self.settings.ssh_auto_reconnect && session.end().is_none() {
                 self.rt.spawn(async move {
@@ -156,7 +156,9 @@ impl WorkspaceView {
             return;
         }
         let panes = self.tabs.iter().flat_map(|tab| &tab.panes);
-        for pane in panes.filter(|p| p.ssh_profile.is_some() && p.disconnected_msg.is_none()) {
+        for pane in panes.filter(|p| {
+            p.session.is_native_ssh() && p.ssh_profile.is_some() && p.disconnected_msg.is_none()
+        }) {
             let session = Arc::clone(&pane.session);
             if session.end().is_none() {
                 self.rt.spawn(async move {
@@ -181,7 +183,8 @@ impl WorkspaceView {
         };
         pane.reconnect.lost_after(pane.opened_at.elapsed());
         pane.lose(reason);
-        let can_log_in = pane.ssh_profile.as_ref().is_some_and(can_log_in_alone);
+        let can_log_in = pane.session.is_native_ssh()
+            && pane.ssh_profile.as_ref().is_some_and(can_log_in_alone);
         if is_wanted && can_log_in && !pane.session.was_left() {
             self.reconnect_later(id, "");
         }

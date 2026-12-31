@@ -161,6 +161,54 @@ mod tests {
             inspect_ssh_login_output("Welcome to Ubuntu\n* Documentation\nroot@node1:~#"),
             LoginPromptState::ShellPromptReady
         );
+        // Ubuntu MOTD percentage lines ending in `<digit>%` must NOT trigger premature zsh prompt detection.
+        assert_eq!(
+            inspect_ssh_login_output("  Memory usage: 44%\n  Swap usage:   0%"),
+            LoginPromptState::Pending
+        );
+        assert_eq!(
+            inspect_ssh_login_output("Transferring 100%"),
+            LoginPromptState::Pending
+        );
+        assert_eq!(
+            inspect_ssh_login_output("gpu-box% "),
+            LoginPromptState::ShellPromptReady
+        );
+    }
+
+    #[test]
+    fn double_nested_ssh_preserves_remote_state_until_returning_to_local() {
+        let mut engine = TerminalEngine::new(100, 30, "mbp");
+        engine.feed_bytes(b"\x1b]9999;init;zsh;/Users/dev;dev;mbp;;local\x07");
+
+        // Hop 1: local -> gpu-ubuntu
+        engine.feed_bytes(b"\x1b]9999;preexec;ssh root@192.168.159.116;/Users/dev\x07");
+        let evs = engine.feed_bytes(b"\x1b]9999;init;bash;/root;root;gpu-ubuntu;;remote\x07");
+        assert!(engine.is_remote_active());
+        assert_eq!(engine.host(), "gpu-ubuntu");
+        assert!(evs.iter().any(|e| matches!(e, TerminalEvent::SubshellEntered { .. })));
+
+        // Hop 2: gpu-ubuntu -> inner-node
+        engine.feed_bytes(b"\x1b]9999;preexec;ssh root@10.0.0.5;/root\x07");
+        engine.feed_bytes(b"\x1b]9999;init;bash;/opt;root;inner-node;;remote\x07");
+        assert!(!engine.is_command_running());
+        assert!(engine.is_remote_active());
+        assert_eq!(engine.host(), "inner-node");
+        assert_eq!(engine.cwd(), "/opt");
+
+        // Exit Hop 2 -> back to gpu-ubuntu (origin=remote, so NOT SubshellExited!)
+        engine.feed_bytes(b"\x1b]9999;preexec;exit;/opt\x07");
+        let evs = engine.feed_bytes(b"\x1b]9999;precmd;0;/root;;root;gpu-ubuntu;remote\x07");
+        assert!(engine.is_remote_active());
+        assert_eq!(engine.host(), "gpu-ubuntu");
+        assert!(!evs.iter().any(|e| matches!(e, TerminalEvent::SubshellExited { .. })));
+
+        // Exit Hop 1 -> back to local mbp (origin=local -> SubshellExited!)
+        engine.feed_bytes(b"\x1b]9999;preexec;exit;/root\x07");
+        let evs = engine.feed_bytes(b"\x1b]9999;precmd;0;/Users/dev;;dev;mbp;local\x07");
+        assert!(!engine.is_remote_active());
+        assert_eq!(engine.host(), "mbp");
+        assert!(evs.iter().any(|e| matches!(e, TerminalEvent::SubshellExited { .. })));
     }
 
     #[test]

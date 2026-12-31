@@ -243,10 +243,14 @@ pub fn inspect_ssh_login_output(output: &str) -> LoginPromptState {
     // - `[root@centos ~]#`
     // - `zsh%`
     // - `~ ❯` / `➜ ~`
+    // Guard against percentages like Ubuntu MOTD `Swap usage: 0%` / `Memory usage: 44%`.
     let trimmed = line.trim();
+    let ends_with_zsh_prompt = trimmed
+        .strip_suffix('%')
+        .is_some_and(|before| !before.chars().last().is_some_and(|c| c.is_ascii_digit()));
     if trimmed.ends_with('#')
         || trimmed.ends_with('$')
-        || trimmed.ends_with('%')
+        || ends_with_zsh_prompt
         || trimmed.ends_with('❯')
         || trimmed.ends_with('➜')
         || trimmed.starts_with("➜ ")

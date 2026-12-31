@@ -274,7 +274,9 @@ impl TerminalSession {
                             let parsed = pending_ssh_cmd
                                 .take()
                                 .or_else(|| parse_interactive_ssh_command(spawning_command));
-                            if let Some(ssh_target) = parsed {
+                            if sidecar_bg.read().is_none()
+                                && let Some(ssh_target) = parsed
+                            {
                                 let _ = notice_bg.send(SessionNotice::SshSidecarNeeded(ssh_target));
                             }
                         }
@@ -358,14 +360,17 @@ impl TerminalSession {
             let mut prompts = PromptWatch::default();
             // Whether the next shell comes right after the menu.
             let mut is_shell_new = true;
+            let mut warpified_block_id: Option<BlockId> = None;
             while let Some(bytes) = out_rx.recv().await {
                 let prompt = shows_menu.then(|| prompts.on_output(&bytes));
                 let mut wants_blocks = false;
+                let mut wants_nested_blocks = false;
                 let events = {
                     let mut eng = engine_bg.write();
                     if prompt == Some(LoginPromptState::Menu) {
                         eng.leave_shell();
                         is_shell_new = true;
+                        warpified_block_id = None;
                     }
                     let events = eng.feed_bytes(&bytes);
                     if prompt == Some(LoginPromptState::ShellPromptReady)
@@ -375,6 +380,25 @@ impl TerminalSession {
                     {
                         eng.expect_bootstrap_echo();
                         wants_blocks = true;
+                    } else if auto_warpify
+                        && eng.is_hooked()
+                        && let Some(block) = eng.active_block()
+                    {
+                        // Also Warpify nested `ssh ...`, `sudo -i`, `su`, `docker exec -it`,
+                        // and `kubectl exec -it` launched inside an active SSH session.
+                        let bid = block.id;
+                        if warpified_block_id != Some(bid)
+                            && is_warpifiable_subshell_command(&block.command)
+                        {
+                            let plain = block.plain_output();
+                            if inspect_ssh_login_output(&plain)
+                                == LoginPromptState::ShellPromptReady
+                            {
+                                warpified_block_id = Some(bid);
+                                eng.expect_bootstrap_echo();
+                                wants_nested_blocks = true;
+                            }
+                        }
                     }
                     events
                 };
@@ -383,6 +407,12 @@ impl TerminalSession {
                 }
                 if wants_blocks {
                     let _ = conn_bg.install_hook();
+                } else if wants_nested_blocks {
+                    let conn_delayed = Arc::clone(&conn_bg);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                        let _ = conn_delayed.install_hook();
+                    });
                 }
                 for ev in events {
                     if let TerminalEvent::WriteBack(ref reply) = ev {
@@ -679,6 +709,11 @@ impl TerminalSession {
             .notice_tx
             .send(SessionNotice::EngineEvent(TerminalEvent::OutputUpdated));
         Ok((block_id, exec_out, duration_ms))
+    }
+
+    /// True if this tab was opened natively over SSH (as opposed to a local PTY running `ssh`).
+    pub fn is_native_ssh(&self) -> bool {
+        matches!(self.kind, SessionKind::Ssh { .. })
     }
 
     /// True if this tab is a native SSH tab OR currently inside a Warpified remote SSH subshell.

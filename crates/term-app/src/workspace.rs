@@ -3075,15 +3075,27 @@ impl WorkspaceView {
                             // the outcome follows as `SidecarAttached` / `SidecarFailed`.
                             TerminalEvent::SubshellEntered { cwd, .. } => {
                                 need_context_refresh = true;
-                                tab.sftp_cwd = cwd;
+                                if !tab.session.has_sftp() {
+                                    tab.sftp_cwd = cwd;
+                                }
                                 tab.scroll_handle.scroll_to_bottom();
                             }
                             TerminalEvent::SubshellExited { .. } => {
                                 need_context_refresh = true;
                                 back_to_local = true;
+                                if !tab.session.is_native_ssh() {
+                                    tab.ssh_profile = None;
+                                    tab.is_production = false;
+                                }
                                 tab.pending_sidecar_profile = None;
                                 tab.sidecar_needs_password = false;
                                 tab.sftp_entries.clear();
+                                tab.remote_metrics = None;
+                                tab.samples.clear();
+                                tab.measured_at = None;
+                                tab.measures_anyway = false;
+                                tab.cpu_delta = term_ssh::CpuDeltaState::default();
+                                tab.metrics_rev = tab.metrics_rev.wrapping_add(1);
                                 // Whatever it said was about the session that just ended.
                                 tab.status_banner = None;
                                 tab.scroll_handle.scroll_to_bottom();
@@ -3197,6 +3209,9 @@ impl WorkspaceView {
                     && self.page == WorkspacePage::Terminal
                     && self.is_session_visible(tab_id)
                 {
+                    if self.monitor_open && self.active_tab().is_some_and(|t| t.id == tab_id) {
+                        self.monitor_open = false;
+                    }
                     self.show_toast("已返回本地终端", cx);
                 }
                 if let Some(reason) = lost {
@@ -3245,8 +3260,19 @@ impl WorkspaceView {
                     }
                 }
                 if let Some(parsed) = sidecar_target {
-                    let profile = self.resolve_parsed_ssh_profile(&parsed);
-                    self.start_sidecar_ssh(tab_id, profile, None, cx);
+                    let already_attached = self.pane_by_session_id(tab_id).is_some_and(|tab| {
+                        tab.session.ssh_connection().is_some()
+                            || tab.pending_sidecar_profile.is_some()
+                    });
+                    if !already_attached {
+                        let profile = self.profile_at(&parsed);
+                        let is_prod = self.host_store.read().is_host_production(&profile);
+                        if let Some(tab) = self.pane_by_session_id_mut(tab_id) {
+                            tab.ssh_profile = Some(profile.clone());
+                            tab.is_production = is_prod;
+                        }
+                        self.start_sidecar_ssh(tab_id, profile, None, cx);
+                    }
                 }
                 if let Some(path) = sftp_sync_path {
                     self.refresh_sftp_dir(tab_id, path, cx);
@@ -3314,10 +3340,23 @@ impl WorkspaceView {
                 true
             }
             UiEvent::SidecarAttached { tab_id, conn } => {
+                let is_still_ssh = self
+                    .pane_by_session_id(tab_id)
+                    .is_some_and(|t| t.session.is_ssh());
+                if !is_still_ssh {
+                    conn.close();
+                    return false;
+                }
+                let profile = conn.profile.clone();
+                let is_prod = self.host_store.read().is_host_production(&profile);
                 let mut sync_cwd = None;
                 if let Some(tab) = self.pane_by_session_id_mut(tab_id) {
                     tab.session.attach_sidecar(conn);
+                    tab.ssh_profile = Some(profile);
+                    tab.is_production = is_prod;
+                    tab.pending_sidecar_profile = None;
                     tab.sidecar_needs_password = false;
+                    tab.metrics_rev = tab.metrics_rev.wrapping_add(1);
                     let cwd = tab.session.cwd();
                     tab.sftp_cwd = cwd.clone();
                     tab.status_banner = None;
@@ -3343,6 +3382,9 @@ impl WorkspaceView {
                 let Some(tab) = self.pane_by_session_id_mut(tab_id) else {
                     return false;
                 };
+                if !tab.session.is_ssh() {
+                    return false;
+                }
                 tab.pending_sidecar_profile = Some(profile.clone());
                 tab.sidecar_needs_password = true;
                 match error.downcast_ref::<LoginError>() {

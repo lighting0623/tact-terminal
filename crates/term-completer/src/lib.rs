@@ -63,7 +63,13 @@ mod tests {
         }
 
         async fn list_path_executables(&self) -> Result<Vec<String>> {
-            Ok(vec!["git".into(), "docker".into(), "systemctl".into()])
+            Ok(vec![
+                "git".into(),
+                "docker".into(),
+                "systemctl".into(),
+                "exitsnoop-bpfcc".into(),
+                "ssh-add".into(),
+            ])
         }
 
         fn ssh_hosts(&self) -> Vec<(String, String)> {
@@ -137,8 +143,30 @@ mod tests {
             store.autosuggest("git c", "/repo", "local").as_deref(),
             Some("git commit -m 'init'")
         );
+        // Failed typo commands (`exit_code != 0`) must not pollute inline autosuggestions.
+        store
+            .record("cat docker-compose.yml", "/data/sub2api", "gpu-ubuntu", 1)
+            .unwrap();
+        assert_eq!(
+            store.autosuggest("cat docker", "/data/sub2api", "gpu-ubuntu"),
+            None
+        );
         let hits = store.fuzzy_search("sng", "prod-1", 5);
         assert_eq!(hits[0].command, "systemctl restart nginx");
+    }
+
+    #[tokio::test]
+    async fn exact_command_match_does_not_preview_unrelated_longer_binary() {
+        let engine = CompletionEngine::new();
+        let env: Arc<dyn CompletionEnv> = Arc::new(MockRemoteEnv);
+
+        for exact in ["exit", "ssh"] {
+            let res = engine.complete(exact, exact.len(), "/root", &env).await;
+            assert_eq!(
+                res.inline_preview, None,
+                "exact command `{exact}` should not suggest a longer binary inline"
+            );
+        }
     }
 
     #[tokio::test]

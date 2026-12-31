@@ -530,9 +530,14 @@ impl CompletionEngine {
         let line = input.trim_start();
         let (fit, items) = rank_items(raw, &ctx.current_token, line, dialect, MAX_CANDIDATES);
 
-        // Compute inline ghost-text preview from the highest-ranked prefix-matching candidate. As
-        // long as nothing of the word has been typed, it would only be a guess.
-        let inline_preview = if cursor == input.len() {
+        // Compute inline ghost-text preview from the highest-ranked prefix-matching candidate.
+        // If the typed token already matches a candidate verbatim (e.g. `exit`, `ssh`, `ls`),
+        // do not skip past it to preview an unrelated longer command like `exitsnoop-bpfcc`.
+        let has_exact_match = !ctx.current_token.is_empty()
+            && items
+                .iter()
+                .any(|cand| !cand.replaces_whole_line && cand.insert_text == ctx.current_token);
+        let inline_preview = if cursor == input.len() && !has_exact_match {
             items
                 .iter()
                 .filter(|cand| !looked_up_by(cand.kind, &ctx.current_token, dialect).is_empty())
@@ -581,8 +586,28 @@ impl CompletionEngine {
                     .await;
             }
             GeneratorKind::SshHosts => {
+                let mut seen: HashSet<String> = HashSet::new();
                 for (alias, detail) in env.ssh_hosts() {
-                    out.push(Raw::new(alias.clone(), detail, CompletionKind::Host));
+                    if seen.insert(alias.clone()) {
+                        out.push(Raw::new(alias, detail, CompletionKind::Host));
+                    }
+                }
+                // Also include hosts from the active machine's own `~/.ssh/config` (crucial when
+                // running nested `ssh <Tab>` from inside a remote Linux server).
+                let remote_cfg_hosts = lines_of(
+                    "awk '/^[[:space:]]*[Hh][Oo][Ss][Tt][[:space:]]+/{for(i=2;i<=NF;i++) if($i !~ /[*?!]/) print $i}' ~/.ssh/config 2>/dev/null | head -n 60",
+                    cwd,
+                    env,
+                )
+                .await;
+                for alias in remote_cfg_hosts {
+                    if seen.insert(alias.clone()) {
+                        out.push(Raw::new(
+                            alias,
+                            "当前主机 ~/.ssh/config",
+                            CompletionKind::Host,
+                        ));
+                    }
                 }
             }
             GeneratorKind::GitBranches => {

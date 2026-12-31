@@ -132,7 +132,7 @@ impl HistoryStore {
                        AS nearness,
                    CASE WHEN MAX(host = ?3) THEN ?3 ELSE MAX(host) END
             FROM history
-            WHERE command > ?1 AND command < ?2
+            WHERE command > ?1 AND command < ?2 AND exit_code = 0
             GROUP BY command
             ORDER BY nearness DESC, MAX(executed_at) + COUNT(*) * 3600 DESC
             LIMIT ?5

@@ -509,7 +509,10 @@ impl WorkspaceView {
                 )
             })
             .when_some(pane.disconnected_msg.clone(), |el, reason| {
-                let (id, can_reconnect) = (pane.id, pane.ssh_profile.is_some());
+                let (id, can_reconnect) = (
+                    pane.id,
+                    pane.session.is_native_ssh() && pane.ssh_profile.is_some(),
+                );
                 let is_retrying = pane.reconnect.is_going_on();
                 el.child(
                     pane_strip(theme, true)
