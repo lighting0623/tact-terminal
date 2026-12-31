@@ -217,7 +217,42 @@ impl CompletionMenu {
         self.items = result.items;
         self.window = ListWindow::default();
         self.open &= !self.items.is_empty();
-        if editor.autosuggestion.is_none() {
+        let has_real_path_candidates = self.items.iter().any(|it| {
+            matches!(
+                it.kind,
+                term_completer::CompletionKind::File | term_completer::CompletionKind::Directory
+            )
+        });
+        let suggestion_matches_candidate =
+            editor.autosuggestion.as_deref().is_some_and(|suggested| {
+                (0..self.items.len()).any(|idx| {
+                    let item = &self.items[idx];
+                    !item.replaces_whole_line
+                        && suggested
+                            .strip_prefix(self.preview(idx).0.as_str())
+                            .is_some_and(|rest| {
+                                item.is_dir() || rest.is_empty() || rest.starts_with(' ')
+                            })
+                })
+            });
+        // When a path-taking command (e.g. `cat`, `cd`, `vim`) has real candidates in the current
+        // directory, never let a stale relative filename from another directory's history
+        // (e.g. `cat docker-compose.yml` when this folder only has `docker-compose.yaml`) hijack
+        // the inline ghost suggestion.
+        let stale_path_suggestion = result.expects_path
+            && !self.guess
+            && has_real_path_candidates
+            && !suggestion_matches_candidate
+            && editor.autosuggestion.as_deref().is_some_and(|suggested| {
+                let tok = suggested
+                    .get(self.range.start..)
+                    .and_then(|s| s.split_whitespace().next())
+                    .unwrap_or("");
+                !tok.is_empty()
+                    && !tok.starts_with(['/', '~', '-', '$', '\'', '"', '.'])
+                    && !tok.as_bytes().get(1).is_some_and(|&b| b == b':')
+            });
+        if editor.autosuggestion.is_none() || stale_path_suggestion {
             editor.autosuggestion = result.inline_preview;
         } else {
             self.prefer_suggested(editor);
@@ -958,6 +993,37 @@ mod tests {
         assert!(p.menu.scroll(3.0));
         p.keys("tab");
         assert!(p.menu.visible_rows().contains(&p.menu.filled().unwrap()));
+    }
+
+    #[test]
+    fn stale_history_filename_from_other_dir_does_not_override_real_file() {
+        let mut p = Prompt::new();
+        // `/w` has `notes.md` (NOT `notes.txt`), while history from `/other` had `cat notes.txt`.
+        p.history
+            .record("cat notes.txt", "/other", "local", 0)
+            .unwrap();
+
+        // Typing `cat not` must preview the REAL file `notes.md` in `/w`, not nonexistent `notes.txt`!
+        p.keys("cat space not");
+        assert_eq!(p.editor.autosuggestion.as_deref(), Some("cat notes.md"));
+        p.keys("tab");
+        assert_eq!(p.state(), ("cat notes.md |".into(), false));
+
+        // Right after `cat `, do not suggest nonexistent `cat notes.txt` from `/other`.
+        let mut p2 = Prompt::new();
+        p2.history
+            .record("cat notes.txt", "/other", "local", 0)
+            .unwrap();
+        p2.keys("cat space");
+        assert_eq!(p2.editor.autosuggestion, None);
+
+        // When the history file DOES exist in `/w` (`notes.md`), history still wins!
+        let mut p3 = Prompt::new();
+        p3.history
+            .record("cat notes.md", "/other", "local", 0)
+            .unwrap();
+        p3.keys("cat space");
+        assert_eq!(p3.editor.autosuggestion.as_deref(), Some("cat notes.md"));
     }
 
     #[test]

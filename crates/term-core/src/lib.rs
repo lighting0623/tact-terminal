@@ -32,8 +32,8 @@ pub use remote_hook::RemoteHookInstaller;
 pub use safety::{CommandAssessment, CommandRisk, classify_command, classify_powershell};
 pub use ssh_detect::{
     LoginPromptState, ParsedSshCommand, PromptWatch, inspect_ssh_login_output,
-    is_warpifiable_subshell_command, parse_interactive_ssh_command, parse_ssh_address,
-    without_escapes,
+    is_warpifiable_subshell_command, parse_interactive_ssh_command, parse_native_ssh_command,
+    parse_ssh_address, without_escapes,
 };
 
 #[cfg(test)]
@@ -174,6 +174,33 @@ mod tests {
             inspect_ssh_login_output("gpu-box% "),
             LoginPromptState::ShellPromptReady
         );
+
+        // Native SSH command interception: clean interactive commands connect directly via Tact
+        // (one auth for Shell + SFTP + completion), while OpenSSH-only flags/pipelines pass through.
+        let native = parse_native_ssh_command("ssh -A -p 2222 root@192.168.159.116").unwrap();
+        assert_eq!(native.user.as_deref(), Some("root"));
+        assert_eq!(native.host, "192.168.159.116");
+        assert_eq!(native.port, Some(2222));
+        assert!(native.forward_agent);
+
+        let attached_port = parse_native_ssh_command("ssh -p2200 ubuntu@10.0.0.5").unwrap();
+        assert_eq!(attached_port.port, Some(2200));
+
+        for passthrough in [
+            "command ssh root@192.168.159.116",
+            "sudo ssh root@192.168.159.116",
+            "ssh -L 8080:localhost:80 root@192.168.159.116",
+            "ssh -D 1080 root@192.168.159.116",
+            "ssh -v root@192.168.159.116",
+            "ssh -o StrictHostKeyChecking=no root@192.168.159.116",
+            "ssh root@192.168.159.116 ls -la",
+            "ssh root@192.168.159.116 && echo done",
+        ] {
+            assert!(
+                parse_native_ssh_command(passthrough).is_none(),
+                "expected passthrough for: {passthrough}"
+            );
+        }
     }
 
     #[test]

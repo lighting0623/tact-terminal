@@ -1467,6 +1467,9 @@ impl WorkspaceView {
         if let Some(jump) = &parsed.proxy_jump {
             profile.proxy_jump = Some(jump.clone());
         }
+        if parsed.forward_agent {
+            profile.forward_agent = true;
+        }
         profile
     }
 
@@ -1490,7 +1493,17 @@ impl WorkspaceView {
             None => true,
         };
         if let Some(host) = hosts.iter().find(is_same) {
-            return host.clone();
+            let mut matched = host.clone();
+            if let Some(id) = &parsed.identity_file {
+                matched.identity_file = Some(id.clone());
+            }
+            if let Some(jump) = &parsed.proxy_jump {
+                matched.proxy_jump = Some(jump.clone());
+            }
+            if parsed.forward_agent {
+                matched.forward_agent = true;
+            }
+            return matched;
         }
         if let Some(host) = hosts.first() {
             profile.group = host.group.clone();

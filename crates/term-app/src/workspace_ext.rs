@@ -753,6 +753,42 @@ impl WorkspaceView {
             self.show_toast(reason, cx);
             return;
         }
+        // Intercept standalone `ssh user@host` typed in a local terminal and open it natively
+        // through Tact's multiplexed SSH engine — one login powers Shell + Blocks + SFTP + remote
+        // path completion + telemetry HUD with zero second SFTP password prompt!
+        if !is_group
+            && let Some(pane) = only
+            && !pane.session.is_ssh()
+            && let Some(parsed) = term_core::parse_native_ssh_command(cmd)
+        {
+            let target_id = pane.id;
+            let cwd = pane.session.cwd();
+            let profile = self.profile_at(&parsed);
+            if let Some(pane) = self.pane_by_session_id_mut(target_id) {
+                pane.editor.clear();
+                let trimmed = cmd.trim().to_string();
+                pane.history_items.retain(|h| h != &trimmed);
+                pane.history_items.insert(0, trimmed);
+                if pane.history_items.len() > 200 {
+                    pane.history_items.truncate(200);
+                }
+            }
+            let hist = Arc::clone(&self.history);
+            let cmd_bg = cmd.to_string();
+            self.rt.spawn_blocking(move || {
+                let _ = hist.record(&cmd_bg, &cwd, "local", 0);
+            });
+            // If this local tab was a blank start tab, seamlessly replace it on connect.
+            self.start_window = self
+                .tabs
+                .iter()
+                .find(|tab| tab.panes.len() == 1 && tab.panes[0].id == target_id)
+                .filter(|tab| self.has_start_page(tab))
+                .map(|tab| (profile.id.clone(), tab.tab_id));
+            self.files_wanted_for = None;
+            self.start_ssh_connect(profile, None, cx);
+            return;
+        }
         let left_out = match is_group {
             true => self.names_of(sessions, |pane| !pane.takes_commands()),
             false => Vec::new(),

@@ -7,17 +7,47 @@ pub struct ParsedSshCommand {
     pub port: Option<u16>,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    pub forward_agent: bool,
 }
 
 /// Parse an interactive `ssh ...` command line.
 /// Returns `None` if it is not an SSH command or if it's non-interactive (e.g. `-T`, `-N`, or has a remote command).
 pub fn parse_interactive_ssh_command(command: &str) -> Option<ParsedSshCommand> {
+    parse_ssh_command_inner(command, false)
+}
+
+/// Parse a standalone interactive `ssh ...` command that Tact can connect natively via its
+/// built-in multiplexed SSH engine (one connection for Shell + SFTP + remote completion + HUD,
+/// never asking for a second SFTP password).
+///
+/// Returns `None` for shell pipelines/chains, explicit `command ssh` / `sudo ssh` bypasses,
+/// non-interactive remote commands (`ssh host ls`), or OpenSSH-only flags (`-L`, `-R`, `-D`,
+/// `-F`, `-o`, `-v`, `-S`, `-M`, `-X`, `-Y`, etc.) so those continue passing through to the
+/// local OpenSSH binary unchanged.
+pub fn parse_native_ssh_command(command: &str) -> Option<ParsedSshCommand> {
     let trimmed = command.trim();
-    let trimmed = trimmed
-        .strip_prefix("command ")
-        .or_else(|| trimmed.strip_prefix("sudo "))
-        .unwrap_or(trimmed)
-        .trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['|', '&', ';', '\n', '>', '<', '`'])
+        || trimmed.contains("$(")
+        || trimmed.starts_with("command ")
+        || trimmed.starts_with("sudo ")
+    {
+        return None;
+    }
+    parse_ssh_command_inner(trimmed, true)
+}
+
+fn parse_ssh_command_inner(command: &str, native_only: bool) -> Option<ParsedSshCommand> {
+    let trimmed = command.trim();
+    let trimmed = if native_only {
+        trimmed
+    } else {
+        trimmed
+            .strip_prefix("command ")
+            .or_else(|| trimmed.strip_prefix("sudo "))
+            .unwrap_or(trimmed)
+            .trim()
+    };
 
     let tokens = split_simple_words(trimmed);
     if !matches!(tokens.first()?.as_str(), "ssh" | "ssh.exe") {
@@ -29,15 +59,16 @@ pub fn parse_interactive_ssh_command(command: &str) -> Option<ParsedSshCommand> 
     let mut port: Option<u16> = None;
     let mut identity_file: Option<String> = None;
     let mut proxy_jump: Option<String> = None;
+    let mut forward_agent = false;
 
     let mut i = 1;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
         match tok {
-            "-T" | "-N" | "-W" | "-O" | "-V" => return None,
+            "-T" | "-N" | "-W" | "-O" | "-V" | "-G" => return None,
             "-p" => {
                 i += 1;
-                port = tokens.get(i)?.parse::<u16>().ok();
+                port = Some(tokens.get(i)?.parse::<u16>().ok().filter(|&p| p > 0)?);
             }
             "-l" => {
                 i += 1;
@@ -51,11 +82,25 @@ pub fn parse_interactive_ssh_command(command: &str) -> Option<ParsedSshCommand> 
                 i += 1;
                 proxy_jump = Some(tokens.get(i)?.clone());
             }
+            "-A" => {
+                forward_agent = true;
+            }
+            "-4" | "-6" | "-C" | "-t" | "-tt" | "-q" => {}
             "-B" | "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-L" | "-m" | "-o" | "-P"
             | "-Q" | "-R" | "-S" | "-w" => {
+                if native_only {
+                    return None;
+                }
                 i += 1;
             }
-            arg if arg.starts_with('-') => {}
+            arg if arg.starts_with("-p") && arg.len() > 2 && arg[2..].chars().all(|c| c.is_ascii_digit()) => {
+                port = Some(arg[2..].parse::<u16>().ok().filter(|&p| p > 0)?);
+            }
+            arg if arg.starts_with('-') => {
+                if native_only {
+                    return None;
+                }
+            }
             pos => {
                 // Second positional arg means non-interactive remote command execution (`ssh host ls`).
                 if host_token.is_some() {
@@ -85,6 +130,7 @@ pub fn parse_interactive_ssh_command(command: &str) -> Option<ParsedSshCommand> 
         port,
         identity_file,
         proxy_jump,
+        forward_agent,
     })
 }
 
@@ -135,6 +181,7 @@ pub fn parse_ssh_address(text: &str) -> Option<ParsedSshCommand> {
         port,
         identity_file: None,
         proxy_jump: None,
+        forward_agent: false,
     })
 }
 

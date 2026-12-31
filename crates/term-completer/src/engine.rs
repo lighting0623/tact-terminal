@@ -168,6 +168,9 @@ pub struct CompletionResult {
     pub last_word: bool,
     /// There could be more, but it would have taken a command on a host that records it.
     pub is_partial: bool,
+    /// True when the active command spec explicitly takes filesystem paths (e.g. `cat`, `cd`,
+    /// `vim`, `ls`) or the typed token itself is a path.
+    pub expects_path: bool,
     /// Optional inline ghost-text full command preview derived from the top candidate.
     pub inline_preview: Option<String>,
 }
@@ -378,6 +381,7 @@ impl CompletionEngine {
             ctx.current_token = ctx.current_token.replacen('～', "~", 1);
         }
         let mut raw: Vec<Raw> = Vec::new();
+        let mut expects_path = false;
         // Candidates for the whole line would throw away anything else that is on it.
         let history = history.filter(|_| {
             cursor == input.len() && !input[..ctx.replace_range.start].contains(CLAUSE_SEPARATORS)
@@ -387,6 +391,7 @@ impl CompletionEngine {
         let is_path = dialect.is_way(&ctx.current_token);
         if ctx.is_command_position {
             if is_path {
+                expects_path = true;
                 self.collect_paths(typed, &ctx.current_token, cwd, false, env, &mut raw)
                     .await;
             } else {
@@ -485,6 +490,11 @@ impl CompletionEngine {
                 }));
 
                 // Files are the fallback, but not where a subcommand has to stand.
+                expects_path = is_path
+                    || matches!(
+                        active_generator,
+                        Some(GeneratorKind::Files | GeneratorKind::Directories)
+                    );
                 if active_generator.is_none() && active_subcommands.is_empty() {
                     active_generator = Some(GeneratorKind::Files);
                 }
@@ -563,6 +573,7 @@ impl CompletionEngine {
             is_partial: env.left_out(),
             replace_range: ctx.replace_range,
             items,
+            expects_path,
             inline_preview,
         }
     }
