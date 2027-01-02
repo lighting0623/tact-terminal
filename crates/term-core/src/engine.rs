@@ -280,8 +280,16 @@ impl TerminalEngine {
     pub fn is_on_another_host(&self) -> bool {
         let short = |host: &str| host.split('.').next().unwrap_or(host).to_lowercase();
         let first = self.state.logged_in.as_ref();
-        self.state.in_remote_subshell
-            && first.is_none_or(|(_, host)| short(host) != short(&self.state.host))
+        if self.state.is_native_ssh {
+            self.state.hooked
+                && !self.state.host.is_empty()
+                && first.is_some_and(|(_, host)| {
+                    !host.is_empty() && short(host) != short(&self.state.host)
+                })
+        } else {
+            self.state.in_remote_subshell
+                && first.is_none_or(|(_, host)| short(host) != short(&self.state.host))
+        }
     }
 
     pub fn is_command_running(&self) -> bool {
@@ -516,6 +524,7 @@ impl TerminalEngine {
     /// it as it is, until another shell reports.
     pub fn leave_shell(&mut self) {
         let state = &mut self.state;
+        state.logged_in = None;
         if !std::mem::take(&mut state.hooked) {
             return;
         }
@@ -705,8 +714,10 @@ impl EngineState {
                 if !host.is_empty() {
                     self.host = host.clone();
                 }
-                self.logged_in
-                    .get_or_insert_with(|| (self.user.clone(), self.host.clone()));
+                if !is_remote_origin || self.is_native_ssh {
+                    self.logged_in
+                        .get_or_insert_with(|| (self.user.clone(), self.host.clone()));
+                }
                 self.git_branch = git_branch.clone();
                 self.prompt_sink.reset();
                 self.prompts += 1;

@@ -34,7 +34,7 @@ use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::local::LocalPtyHandle;
-use crate::ssh_env::SshCompletionEnv;
+use crate::ssh_env::{SshCompletionEnv, UnattachedRemoteCompletionEnv};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionKind {
@@ -62,7 +62,7 @@ enum Transport {
     Ssh(Arc<SshConnection>),
 }
 
-type SidecarSshSlot = Arc<RwLock<Option<(Arc<SshConnection>, Arc<dyn CompletionEnv>)>>>;
+type SidecarSshSlot = Arc<RwLock<Option<(Arc<SshConnection>, String, Arc<dyn CompletionEnv>)>>>;
 
 /// Shells get their blocks within a second of the login. After this one does without.
 pub const BLOCK_MODE_PATIENCE: Duration = Duration::from_secs(6);
@@ -281,7 +281,7 @@ impl TerminalSession {
                             }
                         }
                         TerminalEvent::SubshellExited { .. } => {
-                            if let Some((conn, _)) = sidecar_bg.write().take() {
+                            if let Some((conn, _, _)) = sidecar_bg.write().take() {
                                 conn.close();
                             }
                             warpified_block_id = None;
@@ -292,7 +292,7 @@ impl TerminalSession {
                     let _ = notice_bg.send(SessionNotice::EngineEvent(ev));
                 }
             }
-            if let Some((conn, _)) = sidecar_bg.write().take() {
+            if let Some((conn, _, _)) = sidecar_bg.write().take() {
                 conn.close();
             }
             report_end(&engine_bg, &end_bg, &notice_bg, "Shell 会话已结束");
@@ -540,15 +540,16 @@ impl TerminalSession {
     /// Attach a background SFTP + Exec sidecar to a local tab that entered SSH via `ssh ...`.
     pub fn attach_sidecar(&self, conn: Arc<SshConnection>) {
         let hosts_fn = Arc::clone(&self.ssh_hosts_fn);
+        let attached_host = self.engine.read().host().to_string();
         let env: Arc<dyn CompletionEnv> =
             Arc::new(SshCompletionEnv::new(Arc::clone(&conn), move || {
                 (hosts_fn)()
             }));
-        *self.sidecar_ssh.write() = Some((conn, env));
+        *self.sidecar_ssh.write() = Some((conn, attached_host, env));
     }
 
     pub fn detach_sidecar(&self) {
-        if let Some((conn, _)) = self.sidecar_ssh.write().take() {
+        if let Some((conn, _, _)) = self.sidecar_ssh.write().take() {
             conn.close();
         }
     }
@@ -558,8 +559,20 @@ impl TerminalSession {
     }
 
     pub fn completion_env(&self) -> Arc<dyn CompletionEnv> {
-        if let Some((_, env)) = self.sidecar_ssh.read().as_ref() {
-            return Arc::clone(env);
+        if let Some((_, attached_host, env)) = self.sidecar_ssh.read().as_ref() {
+            let cur = self.engine.read().host().to_string();
+            let short = |h: &str| h.split('.').next().unwrap_or(h).to_lowercase();
+            if attached_host.is_empty() || cur.is_empty() || short(attached_host) == short(&cur) {
+                return Arc::clone(env);
+            }
+            return Arc::new(UnattachedRemoteCompletionEnv::new(Arc::clone(
+                &self.ssh_hosts_fn,
+            )));
+        }
+        if self.engine.read().is_on_another_host() || self.is_behind_menu() {
+            return Arc::new(UnattachedRemoteCompletionEnv::new(Arc::clone(
+                &self.ssh_hosts_fn,
+            )));
         }
         Arc::clone(&self.local_completion_env)
     }
@@ -580,7 +593,7 @@ impl TerminalSession {
                 .sidecar_ssh
                 .read()
                 .as_ref()
-                .and_then(|(conn, _)| conn.sftp.clone()),
+                .and_then(|(conn, _, _)| conn.sftp.clone()),
         }
     }
 
@@ -591,7 +604,7 @@ impl TerminalSession {
                 .sidecar_ssh
                 .read()
                 .as_ref()
-                .map(|(conn, _)| Arc::clone(conn)),
+                .map(|(conn, _, _)| Arc::clone(conn)),
         }
     }
 
@@ -721,6 +734,12 @@ impl TerminalSession {
         matches!(self.kind, SessionKind::Ssh { .. }) || self.engine.read().is_remote_active()
     }
 
+    /// True when the active shell inside this session has moved onto another machine/container
+    /// than the session originally started on.
+    pub fn is_on_another_host(&self) -> bool {
+        self.engine.read().is_on_another_host()
+    }
+
     pub fn has_sftp(&self) -> bool {
         self.sftp().is_some()
     }
@@ -737,11 +756,34 @@ impl TerminalSession {
                     false => label.clone(),
                 }
             }
-            SessionKind::Ssh { label, .. } => label.clone(),
+            SessionKind::Ssh { label, .. } => {
+                let eng = self.engine.read();
+                if eng.is_on_another_host() {
+                    format!("{label}/{}", eng.host())
+                } else {
+                    label.clone()
+                }
+            }
             SessionKind::Local => {
+                if let Some((conn, attached_host, _)) = self.sidecar_ssh.read().as_ref() {
+                    let cur = self.engine.read().host().to_string();
+                    let short = |h: &str| h.split('.').next().unwrap_or(h).to_lowercase();
+                    if attached_host.is_empty()
+                        || cur.is_empty()
+                        || short(attached_host) == short(&cur)
+                    {
+                        return conn.profile.name.clone();
+                    }
+                    return format!("{}/{cur}", conn.profile.name);
+                }
                 let eng = self.engine.read();
                 if eng.is_remote_active() {
-                    eng.host().to_string()
+                    let h = eng.host();
+                    if !h.is_empty() && h != "local" {
+                        h.to_string()
+                    } else {
+                        "remote".to_string()
+                    }
                 } else {
                     "local".to_string()
                 }
@@ -1472,6 +1514,12 @@ mod tests {
         session.execute_command(login).expect("run");
         assert!(wait_until(&session, |s| s.engine.read().is_on_another_host()).await);
         assert!(ask().await.is_err());
+        // Completion environment must also stop exposing this computer's local filesystem and $HOME!
+        let env = session.completion_env();
+        assert_eq!(env.home_dir(), "");
+        assert!(!env.knows_commands());
+        assert!(env.list_dir("/tmp").await.is_err());
+        assert_eq!(session.host_key(), "db-01");
         session.close();
     }
 

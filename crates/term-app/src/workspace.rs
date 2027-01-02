@@ -3091,12 +3091,24 @@ impl WorkspaceView {
                         SessionNotice::EngineEvent(engine_ev) => match engine_ev {
                             TerminalEvent::HookInitialized { .. } => {
                                 need_context_refresh = true;
-                                is_another_host = tab.session.is_behind_menu();
+                                is_another_host = tab.session.is_behind_menu()
+                                    || tab.session.is_on_another_host();
+                                if is_another_host {
+                                    tab.editor.autosuggestion = None;
+                                    tab.completion.close();
+                                    tab.completion_latest_req
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                             // No banner: `sudo -i` or `docker exec` end up here too, and for SSH
                             // the outcome follows as `SidecarAttached` / `SidecarFailed`.
                             TerminalEvent::SubshellEntered { cwd, .. } => {
                                 need_context_refresh = true;
+                                is_another_host = true;
+                                tab.editor.autosuggestion = None;
+                                tab.completion.close();
+                                tab.completion_latest_req
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if !tab.session.has_sftp() {
                                     tab.sftp_cwd = cwd;
                                 }
@@ -3104,7 +3116,12 @@ impl WorkspaceView {
                             }
                             TerminalEvent::SubshellExited { .. } => {
                                 need_context_refresh = true;
+                                is_another_host = true;
                                 back_to_local = true;
+                                tab.editor.autosuggestion = None;
+                                tab.completion.close();
+                                tab.completion_latest_req
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if !tab.session.is_native_ssh() {
                                     tab.ssh_profile = None;
                                     tab.is_production = false;
@@ -3371,9 +3388,18 @@ impl WorkspaceView {
                 }
                 let profile = conn.profile.clone();
                 let is_prod = self.host_store.read().is_host_production(&profile);
+                let history = Arc::clone(&self.history);
                 let mut sync_cwd = None;
+                let mut needs_completion_refresh = false;
                 if let Some(tab) = self.pane_by_session_id_mut(tab_id) {
                     tab.session.attach_sidecar(conn);
+                    let host = tab.session.host_key();
+                    tab.history_items = history.recent_commands(Some(&host), 200);
+                    tab.editor.autosuggestion = None;
+                    tab.completion.close();
+                    tab.completion_latest_req
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    needs_completion_refresh = !tab.editor.text().is_empty();
                     tab.ssh_profile = Some(profile);
                     tab.is_production = is_prod;
                     tab.pending_sidecar_profile = None;
@@ -3383,6 +3409,9 @@ impl WorkspaceView {
                     tab.sftp_cwd = cwd.clone();
                     tab.status_banner = None;
                     sync_cwd = Some(cwd);
+                }
+                if needs_completion_refresh {
+                    self.refresh_completions_of(tab_id, cx);
                 }
                 if self.page == WorkspacePage::Terminal && self.is_session_visible(tab_id) {
                     self.show_toast("已连上 SFTP", cx);
@@ -3698,7 +3727,7 @@ impl WorkspaceView {
                 result,
             } => {
                 let then = self.pane_by_session_id_mut(tab_id).and_then(|t| {
-                    if autosuggestion.is_some() {
+                    if t.completion.is_waiting_for(request, &t.editor) {
                         t.editor.autosuggestion = autosuggestion;
                     }
                     t.completion.receive(request, result, &mut t.editor)

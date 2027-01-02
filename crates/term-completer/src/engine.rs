@@ -171,6 +171,8 @@ pub struct CompletionResult {
     /// True when the active command spec explicitly takes filesystem paths (e.g. `cat`, `cd`,
     /// `vim`, `ls`) or the typed token itself is a path.
     pub expects_path: bool,
+    /// True when `collect_paths` actually obtained a real directory listing from `CompletionEnv`.
+    pub path_dir_listed: bool,
     /// Optional inline ghost-text full command preview derived from the top candidate.
     pub inline_preview: Option<String>,
 }
@@ -382,6 +384,7 @@ impl CompletionEngine {
         }
         let mut raw: Vec<Raw> = Vec::new();
         let mut expects_path = false;
+        let mut path_dir_listed = false;
         // Candidates for the whole line would throw away anything else that is on it.
         let history = history.filter(|_| {
             cursor == input.len() && !input[..ctx.replace_range.start].contains(CLAUSE_SEPARATORS)
@@ -392,7 +395,8 @@ impl CompletionEngine {
         if ctx.is_command_position {
             if is_path {
                 expects_path = true;
-                self.collect_paths(typed, &ctx.current_token, cwd, false, env, &mut raw)
+                path_dir_listed |= self
+                    .collect_paths(typed, &ctx.current_token, cwd, false, env, &mut raw)
                     .await;
             } else {
                 if let Some(hist) = history
@@ -499,8 +503,16 @@ impl CompletionEngine {
                     active_generator = Some(GeneratorKind::Files);
                 }
                 if let Some(kind) = &active_generator {
-                    self.run_generator_kind(kind, typed, &ctx.current_token, cwd, env, &mut raw)
-                        .await;
+                    self.run_generator_kind(
+                        kind,
+                        typed,
+                        &ctx.current_token,
+                        cwd,
+                        env,
+                        &mut path_dir_listed,
+                        &mut raw,
+                    )
+                    .await;
                 }
                 let has_paths = matches!(
                     active_generator,
@@ -511,7 +523,8 @@ impl CompletionEngine {
                     )
                 );
                 if is_path && !has_paths {
-                    self.collect_paths(typed, &ctx.current_token, cwd, false, env, &mut raw)
+                    path_dir_listed |= self
+                        .collect_paths(typed, &ctx.current_token, cwd, false, env, &mut raw)
                         .await;
                 }
 
@@ -574,10 +587,12 @@ impl CompletionEngine {
             replace_range: ctx.replace_range,
             items,
             expects_path,
+            path_dir_listed,
             inline_preview,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_generator_kind(
         &self,
         kind: &GeneratorKind,
@@ -585,15 +600,18 @@ impl CompletionEngine {
         current_token: &str,
         cwd: &str,
         env: &Arc<dyn CompletionEnv>,
+        path_dir_listed: &mut bool,
         out: &mut Vec<Raw>,
     ) {
         match kind {
             GeneratorKind::Files | GeneratorKind::CargoTargets => {
-                self.collect_paths(typed, current_token, cwd, false, env, out)
+                *path_dir_listed |= self
+                    .collect_paths(typed, current_token, cwd, false, env, out)
                     .await;
             }
             GeneratorKind::Directories => {
-                self.collect_paths(typed, current_token, cwd, true, env, out)
+                *path_dir_listed |= self
+                    .collect_paths(typed, current_token, cwd, true, env, out)
                     .await;
             }
             GeneratorKind::SshHosts => {
@@ -707,7 +725,7 @@ impl CompletionEngine {
     }
 
     /// Names in the directory that `token` points into. `typed` is the same word as it stands in the
-    /// line, quoting included.
+    /// line, quoting included. Returns `true` when `env.list_dir` succeeded.
     async fn collect_paths(
         &self,
         typed: &str,
@@ -716,7 +734,7 @@ impl CompletionEngine {
         dirs_only: bool,
         env: &Arc<dyn CompletionEnv>,
         out: &mut Vec<Raw>,
-    ) {
+    ) -> bool {
         let dialect = env.dialect();
         let word = PathWord::new(typed, token, cwd, &env.home_dir(), dialect);
         let slash = word.slash;
@@ -726,7 +744,7 @@ impl CompletionEngine {
             out.push(Raw::new(above, "上级目录", CompletionKind::Directory).inserting(insert));
         }
         let Ok(entries) = env.list_dir(&word.dir).await else {
-            return;
+            return false;
         };
 
         let show_hidden = word.partial.starts_with('.');
@@ -751,6 +769,7 @@ impl CompletionEngine {
                 Raw::new(entry.name, "文件", CompletionKind::File).inserting(insert)
             });
         }
+        true
     }
 }
 

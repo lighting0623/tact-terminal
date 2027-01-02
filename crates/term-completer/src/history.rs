@@ -73,6 +73,8 @@ impl HistoryStore {
                 executed_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_history_host_time ON history (host, executed_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_history_host_suggest
+                ON history (host, command, cwd, executed_at) WHERE exit_code = 0;
             -- Holds everything `starting_with` needs, so that it never has to visit the table.
             CREATE INDEX IF NOT EXISTS idx_history_suggest
                 ON history (command, host, cwd, executed_at);
@@ -110,10 +112,11 @@ impl HistoryStore {
         Some(command)
     }
 
-    /// Commands that go on after `prefix`, with a host they were run on.
-    /// Prioritizes: same host & cwd > same host > global, then recency & frequency.
+    /// Commands that go on after `prefix` on `host`.
+    /// Strictly scoped to `host` so local Mac/Windows paths and commands never leak into remote
+    /// SSH sessions (or vice versa), prioritizing same `cwd` > same `host`, then recency & frequency.
     ///
-    /// This runs on every keystroke, so it has to stay on the index however long the history gets.
+    /// This runs on every keystroke, so it stays on `idx_history_host_suggest` without touching the table.
     pub fn starting_with(
         &self,
         prefix: &str,
@@ -128,11 +131,9 @@ impl HistoryStore {
         let Ok(mut stmt) = conn.prepare_cached(
             r#"
             SELECT command,
-                   MAX(CASE WHEN host = ?3 AND cwd = ?4 THEN 3 WHEN host = ?3 THEN 2 ELSE 1 END)
-                       AS nearness,
-                   CASE WHEN MAX(host = ?3) THEN ?3 ELSE MAX(host) END
+                   MAX(CASE WHEN cwd = ?4 THEN 2 ELSE 1 END) AS nearness
             FROM history
-            WHERE command > ?1 AND command < ?2 AND exit_code = 0
+            WHERE host = ?3 AND command > ?1 AND command < ?2 AND exit_code = 0
             GROUP BY command
             ORDER BY nearness DESC, MAX(executed_at) + COUNT(*) * 3600 DESC
             LIMIT ?5
@@ -142,15 +143,16 @@ impl HistoryStore {
         };
         // Nothing that starts with the prefix sorts after this.
         let end = format!("{prefix}\u{10FFFF}");
+        let host_owned = host.to_string();
         stmt.query_map(params![prefix, end, host, cwd, limit as i64], |row| {
-            Ok((row.get(0)?, row.get(2)?))
+            Ok((row.get(0)?, host_owned.clone()))
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
     }
 
-    /// Distinct commands for walking back with the up arrow: first what was run on `host`, then the
-    /// rest, newest first. Only looks at the latest few thousand entries.
+    /// Distinct commands for walking back with the up arrow: first what was run on `host`, then
+    /// (for remote hosts only) other remote hosts, newest first — never mixing `"local"` and remote.
     pub fn recent_commands(&self, host: Option<&str>, limit: usize) -> Vec<String> {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn.prepare_cached(
@@ -164,6 +166,7 @@ impl HistoryStore {
                 UNION ALL
                 SELECT * FROM (
                     SELECT command, 0 AS here, executed_at, id FROM history
+                    WHERE ?1 IS NULL OR (?1 <> 'local' AND host <> 'local')
                     ORDER BY id DESC LIMIT 3000
                 )
             )
@@ -464,13 +467,41 @@ mod tests {
         );
         assert_eq!(s.autosuggest("", "/a", "local"), None);
         assert_eq!(s.autosuggest("zzz", "/a", "local"), None);
-        assert_eq!(s.starting_with("git", "/a", "local", 9).len(), 3);
+        assert_eq!(s.starting_with("git", "/a", "local", 9).len(), 2);
+    }
+
+    #[test]
+    fn never_leaks_local_paths_or_commands_into_remote_ssh_suggestions() {
+        let s = store(&[
+            ("cat ~/.ssh/id_ed25519.pub", "/Users/thq", "local"),
+            ("brew upgrade", "/Users/thq", "local"),
+            ("cat ~/.ssh/authorized_keys", "/root", "db-01"),
+        ]);
+        // A freshly connected SSH host (`gpu-ubuntu`) must never receive local Mac history
+        // or another server's file paths in inline autosuggestions or prefix completions.
+        assert_eq!(s.autosuggest("cat ~/.ssh/", "/root", "gpu-ubuntu"), None);
+        assert_eq!(s.autosuggest("brew", "/root", "gpu-ubuntu"), None);
+        assert!(
+            s.starting_with("cat ", "/root", "gpu-ubuntu", 5).is_empty(),
+            "prefix suggestions must be strictly host-isolated"
+        );
+        // Meanwhile, local still gets its own suggestion and db-01 gets its own.
+        assert_eq!(
+            s.autosuggest("cat ~/.ssh/", "/Users/thq", "local")
+                .as_deref(),
+            Some("cat ~/.ssh/id_ed25519.pub")
+        );
+        assert_eq!(
+            s.autosuggest("cat ~/.ssh/", "/root", "db-01").as_deref(),
+            Some("cat ~/.ssh/authorized_keys")
+        );
     }
 
     #[test]
     fn walks_back_through_this_host_first() {
         let s = store(&[
             ("ls", "/", "local"),
+            ("systemctl status postgresql", "/", "db"),
             ("uptime", "/", "web"),
             ("df -h", "/", "web"),
             ("make", "/", "local"),
@@ -478,12 +509,19 @@ mod tests {
         ]);
         assert_eq!(
             s.recent_commands(Some("web"), 9),
-            ["uptime", "df -h", "make", "ls"]
+            ["uptime", "df -h", "systemctl status postgresql"]
         );
         assert_eq!(s.recent_commands(Some("web"), 2), ["uptime", "df -h"]);
+        assert_eq!(s.recent_commands(Some("local"), 9), ["make", "ls"]);
         assert_eq!(
             s.recent_commands(None, 9),
-            ["uptime", "make", "df -h", "ls"]
+            [
+                "uptime",
+                "make",
+                "df -h",
+                "systemctl status postgresql",
+                "ls"
+            ]
         );
     }
 
@@ -634,6 +672,18 @@ mod tests {
             plan.iter().any(|step| step.contains("SEARCH")
                 && step.contains("COVERING INDEX idx_history_suggest")),
             "{plan:?}"
+        );
+        let host_plan: Vec<String> = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT command, MAX(CASE WHEN cwd = ?4 THEN 2 ELSE 1 END) FROM history WHERE host = ?3 AND command > ?1 AND command < ?2 AND exit_code = 0 GROUP BY command")
+            .unwrap()
+            .query_map(params!["g", "h", "local", "/a"], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            host_plan.iter().any(|step| step.contains("SEARCH")
+                && step.contains("COVERING INDEX idx_history_host_suggest")),
+            "{host_plan:?}"
         );
     }
 }

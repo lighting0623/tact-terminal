@@ -212,3 +212,45 @@ impl CompletionEnv for SshCompletionEnv {
             .is_some_and(|(_, names)| !names.is_empty())
     }
 }
+
+/// Safe no-op POSIX [`CompletionEnv`] used whenever the terminal shell has moved onto another
+/// host or container without an attached SFTP/Exec connection (e.g. while a direct `ssh ...`
+/// sidecar is still connecting, when a second password is needed, behind a bastion menu, or inside
+/// a nested `ssh` / `docker exec` subshell), preventing local Mac/Windows paths, `$HOME`, and
+/// `$PATH` binaries from ever leaking into remote completions.
+pub struct UnattachedRemoteCompletionEnv {
+    ssh_hosts_fn: Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
+}
+
+impl UnattachedRemoteCompletionEnv {
+    pub fn new(ssh_hosts_fn: Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>) -> Self {
+        Self { ssh_hosts_fn }
+    }
+}
+
+#[async_trait]
+impl CompletionEnv for UnattachedRemoteCompletionEnv {
+    async fn list_dir(&self, _dir: &str) -> Result<Vec<DirEntryInfo>> {
+        bail!("remote filesystem is not attached")
+    }
+
+    async fn run_generator(&self, _shell_cmd: &str, _cwd: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_path_executables(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn ssh_hosts(&self) -> Vec<(String, String)> {
+        (self.ssh_hosts_fn)()
+    }
+
+    fn home_dir(&self) -> String {
+        String::new()
+    }
+
+    fn knows_commands(&self) -> bool {
+        false
+    }
+}

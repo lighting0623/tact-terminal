@@ -198,6 +198,11 @@ impl CompletionMenu {
         self.request
     }
 
+    /// True when `request` still matches the latest request and the current editor state.
+    pub fn is_waiting_for(&self, request: u64, editor: &InputEditor) -> bool {
+        request == self.request && self.seen.is(editor)
+    }
+
     /// Take over the candidates that belong to request number `request`.
     pub fn receive(
         &mut self,
@@ -205,7 +210,7 @@ impl CompletionMenu {
         result: CompletionResult,
         editor: &mut InputEditor,
     ) -> Option<Then> {
-        if request != self.request || !self.seen.is(editor) {
+        if !self.is_waiting_for(request, editor) {
             return None;
         }
         self.pending = false;
@@ -217,12 +222,6 @@ impl CompletionMenu {
         self.items = result.items;
         self.window = ListWindow::default();
         self.open &= !self.items.is_empty();
-        let has_real_path_candidates = self.items.iter().any(|it| {
-            matches!(
-                it.kind,
-                term_completer::CompletionKind::File | term_completer::CompletionKind::Directory
-            )
-        });
         let suggestion_matches_candidate =
             editor.autosuggestion.as_deref().is_some_and(|suggested| {
                 (0..self.items.len()).any(|idx| {
@@ -235,23 +234,20 @@ impl CompletionMenu {
                             })
                 })
             });
-        // When a path-taking command (e.g. `cat`, `cd`, `vim`) has real candidates in the current
-        // directory, never let a stale relative filename from another directory's history
-        // (e.g. `cat docker-compose.yml` when this folder only has `docker-compose.yaml`) hijack
-        // the inline ghost suggestion.
+        // Whenever a path-taking command (e.g. `cat`, `cd`, `vim`) or path token (`~/.ssh/`, `/etc/`,
+        // `./...`, or relative filename) has had its target directory genuinely listed, reject any
+        // history autosuggestion whose child entry does not exist in that directory right now —
+        // even when 0 files matched the typed prefix!
         let stale_path_suggestion = result.expects_path
-            && !self.guess
-            && has_real_path_candidates
+            && !self.is_partial
+            && result.path_dir_listed
+            && self.items.len() < 200
             && !suggestion_matches_candidate
-            && editor.autosuggestion.as_deref().is_some_and(|suggested| {
-                let tok = suggested
-                    .get(self.range.start..)
-                    .and_then(|s| s.split_whitespace().next())
-                    .unwrap_or("");
-                !tok.is_empty()
-                    && !tok.starts_with(['/', '~', '-', '$', '\'', '"', '.'])
-                    && !tok.as_bytes().get(1).is_some_and(|&b| b == b':')
-            });
+            && is_refuted_path_suggestion(
+                editor.text(),
+                &self.range,
+                editor.autosuggestion.as_deref(),
+            );
         if editor.autosuggestion.is_none() || stale_path_suggestion {
             editor.autosuggestion = result.inline_preview;
         } else {
@@ -463,6 +459,55 @@ impl CompletionMenu {
     }
 }
 
+/// True when `suggested` proposes a path child inside the directory already listed for `typed_line[range]`,
+/// so its absence from the completion items proves that the file/directory does not exist right now.
+fn is_refuted_path_suggestion(
+    typed_line: &str,
+    range: &Range<usize>,
+    suggested: Option<&str>,
+) -> bool {
+    let Some(suggested) = suggested else {
+        return false;
+    };
+    let typed_tok = typed_line.get(range.clone()).unwrap_or("");
+    let suggested_tok = suggested
+        .get(range.start..)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("");
+    if suggested_tok.is_empty() || suggested_tok.starts_with(['-', '$', '\'', '"']) {
+        return false;
+    }
+    let (typed_dir_prefix, typed_partial) = match typed_tok.rfind(['/', '\\']) {
+        Some(slash_idx) => (&typed_tok[..=slash_idx], &typed_tok[slash_idx + 1..]),
+        None => ("", typed_tok),
+    };
+    let child = if !typed_dir_prefix.is_empty() {
+        let Some(rest) = suggested_tok.strip_prefix(typed_dir_prefix) else {
+            return false;
+        };
+        rest.split(['/', '\\']).next().unwrap_or("")
+    } else if typed_tok == "~" {
+        let Some(rest) = suggested_tok
+            .strip_prefix("~/")
+            .or_else(|| suggested_tok.strip_prefix("~\\"))
+        else {
+            return false;
+        };
+        rest.split(['/', '\\']).next().unwrap_or("")
+    } else {
+        if suggested_tok.starts_with(['/', '\\', '~'])
+            || suggested_tok.as_bytes().get(1).is_some_and(|&b| b == b':')
+        {
+            return false;
+        }
+        suggested_tok.split(['/', '\\']).next().unwrap_or("")
+    };
+    !child.is_empty()
+        && child != "."
+        && child != ".."
+        && (!child.starts_with('.') || typed_partial.starts_with('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,6 +538,7 @@ mod tests {
             let dir = dir.trim_start_matches("C:").replace('\\', "/");
             Ok(match dir.trim_end_matches(['/', '.']) {
                 "/h" => ["Pictures/", "Projects/"].map(entry).to_vec(),
+                "/h/.ssh" => vec![entry("authorized_keys")],
                 "/w" if self.has_wide_tilde => vec![entry("～/"), entry("main.rs")],
                 "/w/～" => vec![entry("old/")],
                 "/w" => [
@@ -1024,6 +1070,35 @@ mod tests {
             .unwrap();
         p3.keys("cat space");
         assert_eq!(p3.editor.autosuggestion.as_deref(), Some("cat notes.md"));
+
+        // Nonexistent `~/...` or `/...` paths (such as `cat ~/.ssh/id_ed25519.pub` when `~/.ssh/`
+        // only has `authorized_keys`) must NEVER survive once `~/.ssh/` is listed — even when 0
+        // candidates match `id`!
+        let mut p4 = Prompt::new();
+        p4.history
+            .record("cat ~/.ssh/id_ed25519.pub", "/w", "local", 0)
+            .unwrap();
+        p4.keys("cat space ~/.ssh/");
+        assert_eq!(p4.editor.autosuggestion, None);
+        p4.keys("a");
+        assert_eq!(
+            p4.editor.autosuggestion.as_deref(),
+            Some("cat ~/.ssh/authorized_keys")
+        );
+        p4.keys("backspace id");
+        assert_eq!(p4.editor.autosuggestion, None);
+        p4.keys("tab");
+        assert_eq!(p4.state(), ("cat ~/.ssh/id|".into(), true));
+
+        // Even when 0 candidates fuzzy-match in `~/.ssh/`, Tab must still not fill a nonexistent file!
+        let mut p5 = Prompt::new();
+        p5.history
+            .record("cat ~/.ssh/zzz_missing.pub", "/w", "local", 0)
+            .unwrap();
+        p5.keys("cat space ~/.ssh/zz");
+        assert_eq!(p5.editor.autosuggestion, None);
+        p5.keys("tab");
+        assert_eq!(p5.state(), ("cat ~/.ssh/zz|".into(), false));
     }
 
     #[test]
