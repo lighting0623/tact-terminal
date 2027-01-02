@@ -21,6 +21,10 @@ pub const WINDOWS_PANEL_MAX_W: f32 = 480.0;
 pub const HOSTS_PANEL_W: f32 = 300.0;
 pub const HOSTS_PANEL_MIN_W: f32 = 240.0;
 pub const HOSTS_PANEL_MAX_W: f32 = 760.0;
+/// Left group navigation tree on the dedicated Host Manager page.
+pub const SSH_NAV_W: f32 = 296.0;
+pub const SSH_NAV_MIN_W: f32 = 236.0;
+pub const SSH_NAV_MAX_W: f32 = 440.0;
 pub const MONITOR_PANEL_W: f32 = 344.0;
 const SFTP_PANEL_W: f32 = 340.0;
 const SFTP_PANEL_WIDE_W: f32 = 460.0;
@@ -43,6 +47,7 @@ pub enum SidePanel {
 pub enum ListEdge {
     Windows,
     Hosts,
+    SshNav,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +138,12 @@ impl WorkspaceView {
         self.settings.hosts_panel_w.min(most)
     }
 
+    /// Width of the left group navigation tree on the Host Manager page.
+    pub fn ssh_nav_w(&self) -> f32 {
+        let most = (self.area_w() - 480.0).clamp(SSH_NAV_MIN_W, SSH_NAV_MAX_W);
+        self.settings.ssh_nav_w.clamp(SSH_NAV_MIN_W, most)
+    }
+
     /// Width of what stands at the left edge beside the terminal, when it does.
     pub fn left_panel_w(&self) -> f32 {
         match self.lists_windows() {
@@ -159,6 +170,10 @@ impl WorkspaceView {
                 let width = x - (self.window_w - self.area_w());
                 self.settings.hosts_panel_w = width.clamp(HOSTS_PANEL_MIN_W, HOSTS_PANEL_MAX_W);
             }
+            ListEdge::SshNav => {
+                let width = x - (self.window_w - self.area_w());
+                self.settings.ssh_nav_w = width.clamp(SSH_NAV_MIN_W, SSH_NAV_MAX_W);
+            }
         }
     }
 
@@ -168,6 +183,8 @@ impl WorkspaceView {
         edge: ListEdge,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let accent = self.theme.accent_warp;
+        let is_dragging = self.dragging_edge == Some(edge);
         div()
             .id(("list-edge", edge as usize))
             .absolute()
@@ -176,6 +193,8 @@ impl WorkspaceView {
             .right_0()
             .w(px(6.0))
             .cursor_col_resize()
+            .when(is_dragging, |el| el.bg(accent.opacity(0.45)))
+            .hover(move |s| s.bg(accent.opacity(0.32)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {

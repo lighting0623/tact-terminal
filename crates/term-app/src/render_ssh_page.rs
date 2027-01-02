@@ -19,13 +19,14 @@ use term_ssh::{
     group_matches_tree, load_totp_secret, vault_status,
 };
 
-use crate::host_list::{DEFAULT_GROUP, group_dot, host_badge};
+use crate::host_list::{DEFAULT_GROUP, host_badge};
 use crate::host_picks::can_be_picked;
 use crate::icons::{Icons, icon, make_tooltip};
 use crate::modals::{
     ConfirmState, FormPart, HostFormField, HostFormState, HostPane, HostProtoFilter, HostScope,
     HostSort, HostViewMode, SettingsCategory, SshManagerState, VaultModalKind,
 };
+use crate::side_panels::ListEdge;
 use crate::spaces::parse_hex_rgb;
 use crate::text_field::Field;
 use crate::theme::Theme;
@@ -34,13 +35,11 @@ use crate::workspace::WorkspaceView;
 
 /// Widest that a host detail or form grows inside the drawer.
 const CONTENT_W: f32 = 1076.0;
-const NAV_W: f32 = 232.0;
-const NAV_W_NARROW: f32 = 196.0;
-const INFO_DRAWER_W: f32 = 460.0;
-const FORM_DRAWER_W: f32 = 540.0;
+const INFO_DRAWER_W: f32 = 392.0;
+const FORM_DRAWER_W: f32 = 500.0;
 const TOOLBAR_H: f32 = 54.0;
-const GRID_CARD_MIN_W: f32 = 268.0;
-const GRID_CARD_GAP: f32 = 12.0;
+const GRID_CARD_MIN_W: f32 = 256.0;
+const GRID_CARD_GAP: f32 = 10.0;
 
 struct HostPageSnapshot {
     all_hosts: Vec<SshHostProfile>,
@@ -70,17 +69,13 @@ impl WorkspaceView {
         let state = &self.ssh_manager;
         let snap = self.host_page_snapshot();
 
-        let nav_w = if self.area_w() < 860.0 {
-            NAV_W_NARROW
-        } else {
-            NAV_W
-        };
+        let nav_w = self.ssh_nav_w();
         let drawer_w = match state.pane {
             HostPane::Closed => 0.0,
-            HostPane::Info => INFO_DRAWER_W.min(self.area_w() * 0.50),
-            HostPane::Form => FORM_DRAWER_W.min(self.area_w() * 0.56),
+            HostPane::Info => INFO_DRAWER_W.min(self.area_w() * 0.44),
+            HostPane::Form => FORM_DRAWER_W.min(self.area_w() * 0.54),
         };
-        let canvas_w = (self.area_w() - nav_w - drawer_w - 40.0).max(240.0);
+        let canvas_w = (self.area_w() - nav_w - drawer_w - 44.0).max(240.0);
 
         let new_group_popover = state.new_group_open.then(|| {
             deferred(
@@ -98,8 +93,8 @@ impl WorkspaceView {
                     .child(
                         div()
                             .absolute()
-                            .top(px(196.0))
-                            .left(px(14.0))
+                            .top(px(164.0))
+                            .left(px(16.0))
                             .w(px(320.0))
                             .occlude()
                             .shadow(theme.modal_shadows())
@@ -199,7 +194,7 @@ impl WorkspaceView {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Left Fixed Navigation Sidebar (Smart Views + Hierarchical Group Tree)
+    // Left Resizable Navigation Sidebar (2x2 Smart Tiles + Spacious Hierarchical Group Tree)
     // ---------------------------------------------------------------------------------------------
 
     fn render_nav_sidebar(
@@ -211,6 +206,7 @@ impl WorkspaceView {
         let theme = self.theme;
         let state = &self.ssh_manager;
         let searching = !state.search.trim().is_empty();
+        let mono = self.settings.font_family.clone();
 
         let total_count = snap.all_hosts.len();
         let online_count = snap
@@ -226,32 +222,39 @@ impl WorkspaceView {
             .count();
         let config_count = snap.all_hosts.iter().filter(|h| h.from_ssh_config).count();
 
-        let smart_row = |id: &'static str,
-                         scope: HostScope,
-                         leading: AnyElement,
-                         label: &'static str,
-                         count: usize,
-                         highlight_green: bool,
-                         cx: &mut Context<Self>| {
+        let smart_tile = |id: &'static str,
+                          scope: HostScope,
+                          leading: AnyElement,
+                          label: &'static str,
+                          count: usize,
+                          highlight_green: bool,
+                          cx: &mut Context<Self>| {
             let active = !searching && state.scope == scope;
+            let num_font = mono.clone();
             div()
                 .id(id)
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .h(px(30.0))
-                .px(px(9.0))
-                .rounded(px(7.0))
+                .justify_between()
+                .gap(px(6.0))
+                .h(px(36.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
+                .border_1()
                 .text_size(px(12.0))
                 .map(|el| match active {
                     true => el
                         .bg(theme.chosen_bg)
+                        .border_color(theme.accent_warp)
                         .text_color(theme.chosen_text)
                         .font_weight(FontWeight::SEMIBOLD),
                     false => el
+                        .bg(theme.card_bg)
+                        .border_color(theme.border_subtle)
                         .text_color(theme.text_primary)
-                        .hover(move |s| s.bg(theme.hover_bg)),
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(move |s| s.bg(theme.hover_bg).border_color(theme.border_strong)),
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -264,23 +267,24 @@ impl WorkspaceView {
                         cx.notify();
                     }),
                 )
-                .child(leading)
-                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .child(leading)
+                        .child(div().min_w_0().truncate().child(label)),
+                )
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px(px(5.0))
-                        .rounded(px(4.0))
-                        .text_size(px(10.5))
-                        .font_weight(if active || highlight_green {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_family(num_font)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .map(|el| {
                             if highlight_green && count > 0 && !active {
-                                el.bg(theme.accent_green.opacity(0.14))
-                                    .text_color(theme.accent_green)
+                                el.text_color(theme.accent_green)
                             } else if active {
                                 el.text_color(theme.chosen_text)
                             } else {
@@ -291,7 +295,7 @@ impl WorkspaceView {
                 )
         };
 
-        let all_row = smart_row(
+        let all_tile = smart_tile(
             "nav-scope-all",
             HostScope::All,
             icon(
@@ -300,7 +304,7 @@ impl WorkspaceView {
                 if !searching && state.scope == HostScope::All {
                     theme.chosen_text
                 } else {
-                    theme.text_secondary
+                    theme.accent_warp
                 },
             )
             .into_any_element(),
@@ -309,29 +313,7 @@ impl WorkspaceView {
             false,
             cx,
         );
-        let online_row = smart_row(
-            "nav-scope-online",
-            HostScope::Online,
-            div()
-                .w(px(13.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(ui::dot(
-                    7.0,
-                    if online_count > 0 {
-                        theme.accent_green
-                    } else {
-                        theme.border_strong
-                    },
-                ))
-                .into_any_element(),
-            "当前在线",
-            online_count,
-            true,
-            cx,
-        );
-        let fav_row = smart_row(
+        let fav_tile = smart_tile(
             "nav-scope-fav",
             HostScope::Favorites,
             icon(
@@ -353,7 +335,29 @@ impl WorkspaceView {
             false,
             cx,
         );
-        let recent_row = smart_row(
+        let online_tile = smart_tile(
+            "nav-scope-online",
+            HostScope::Online,
+            div()
+                .w(px(13.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(ui::dot(
+                    7.5,
+                    if online_count > 0 {
+                        theme.accent_green
+                    } else {
+                        theme.border_strong
+                    },
+                ))
+                .into_any_element(),
+            "当前在线",
+            online_count,
+            true,
+            cx,
+        );
+        let recent_tile = smart_tile(
             "nav-scope-recent",
             HostScope::Recent,
             icon(
@@ -373,7 +377,7 @@ impl WorkspaceView {
         );
         let show_config = config_count > 0 || state.scope == HostScope::SshConfig;
         let config_row = show_config.then(|| {
-            smart_row(
+            smart_tile(
                 "nav-scope-config",
                 HostScope::SshConfig,
                 icon(
@@ -386,11 +390,12 @@ impl WorkspaceView {
                     },
                 )
                 .into_any_element(),
-                "ssh config",
+                "~/.ssh/config",
                 config_count,
                 false,
                 cx,
             )
+            .h(px(31.0))
         });
 
         // Visible stored groups (exclude unused default group unless selected).
@@ -424,7 +429,8 @@ impl WorkspaceView {
                     .iter()
                     .filter(|h| group_matches_tree(&h.group, &group.name))
                     .count();
-                let depth = group.depth() as f32;
+                let depth = group.depth();
+                let is_sub = depth > 0;
                 let active = !searching && state.scope == HostScope::Group(group.name.clone());
                 let is_folded = state.nav_folded_groups.contains(&group.name);
                 let hover: SharedString = format!("nav-group-row-{i}").into();
@@ -432,28 +438,34 @@ impl WorkspaceView {
                 let toggle_name = group.name.clone();
                 let add_name = group.name.clone();
                 let menu_group = group.clone();
+                let count_font = mono.clone();
+                let dot_color = rgb(parse_hex_rgb(&group.color_hex, 0x268bd2));
 
-                div()
+                let row = div()
                     .id(("nav-group", i))
                     .group(hover.clone())
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .h(px(30.0))
-                    .pl(px(8.0 + depth * 14.0))
-                    .pr(px(7.0))
-                    .rounded(px(7.0))
+                    .gap(px(7.0))
+                    .h(px(if is_sub { 31.0 } else { 34.0 }))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_size(px(if is_sub { 12.5 } else { 13.0 }))
                     .map(|el| match active {
                         true => el
                             .bg(theme.chosen_bg)
                             .text_color(theme.chosen_text)
                             .font_weight(FontWeight::SEMIBOLD),
                         false => el
-                            .text_color(theme.text_primary)
-                            .hover(move |s| s.bg(theme.hover_bg)),
+                            .text_color(if is_sub {
+                                theme.text_secondary
+                            } else {
+                                theme.text_primary
+                            })
+                            .when(!is_sub, |s| s.font_weight(FontWeight::MEDIUM))
+                            .hover(move |s| s.bg(theme.hover_bg).text_color(theme.text_command)),
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -472,15 +484,15 @@ impl WorkspaceView {
                             this.open_group_menu(&menu_group, ev, cx);
                         }),
                     )
-                    .when(any_has_children, |el| {
-                        el.child(if has_children {
+                    .children(match (is_sub, has_children, any_has_children) {
+                        (_, true, _) => Some(
                             div()
                                 .id(("nav-group-fold", i))
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .justify_center()
-                                .size(px(14.0))
+                                .size(px(if is_sub { 14.0 } else { 16.0 }))
                                 .rounded(px(4.0))
                                 .hover(move |s| s.bg(theme.border_subtle))
                                 .on_mouse_down(
@@ -497,15 +509,17 @@ impl WorkspaceView {
                                     } else {
                                         Icons::CHEVRON_DOWN
                                     },
-                                    px(11.0),
+                                    px(if is_sub { 11.0 } else { 11.5 }),
                                     theme.text_muted,
                                 ))
-                                .into_any_element()
-                        } else {
-                            div().w(px(14.0)).flex_shrink_0().into_any_element()
-                        })
+                                .into_any_element(),
+                        ),
+                        (false, false, true) => {
+                            Some(div().w(px(16.0)).flex_shrink_0().into_any_element())
+                        }
+                        _ => None,
                     })
-                    .child(group_dot(&group))
+                    .child(ui::dot(if is_sub { 7.0 } else { 8.5 }, dot_color))
                     .child(
                         div()
                             .flex_1()
@@ -513,17 +527,25 @@ impl WorkspaceView {
                             .truncate()
                             .child(group.leaf_name().to_string()),
                     )
-                    .when(group.is_production, |el| {
-                        el.child(ui::tag("生", theme.err_chip_bg, theme.accent_red))
+                    .when(group.is_production && !is_sub, |el| {
+                        el.child(ui::production_tag(theme))
                     })
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
-                            .text_color(if active {
-                                theme.chosen_text
-                            } else {
-                                theme.text_muted
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(5.0))
+                            .font_family(count_font)
+                            .text_size(px(11.0))
+                            .map(|el| match active {
+                                true => el
+                                    .bg(theme.accent_warp.opacity(0.14))
+                                    .text_color(theme.chosen_text),
+                                false if !is_sub => {
+                                    el.bg(theme.surface_elevated).text_color(theme.text_muted)
+                                }
+                                false => el.text_color(theme.text_muted),
                             })
                             .group_hover(hover.clone(), |s| s.opacity(0.0))
                             .child(count.to_string()),
@@ -532,13 +554,13 @@ impl WorkspaceView {
                         div()
                             .id(("nav-group-add", i))
                             .absolute()
-                            .right(px(5.0))
+                            .right(px(6.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(20.0))
+                            .size(px(22.0))
                             .rounded(px(5.0))
-                            .bg(theme.app_bg)
+                            .bg(theme.card_bg)
                             .border_1()
                             .border_color(theme.border_subtle)
                             .opacity(0.0)
@@ -556,9 +578,20 @@ impl WorkspaceView {
                                     this.new_host_in_group(&add_name, cx);
                                 }),
                             )
-                            .child(icon(Icons::PLUS, px(11.0), theme.accent_warp)),
-                    )
-                    .into_any_element()
+                            .child(icon(Icons::PLUS, px(11.5), theme.accent_warp)),
+                    );
+
+                if is_sub {
+                    div()
+                        .ml(px(17.0 + ((depth - 1) as f32) * 14.0))
+                        .pl(px(9.0))
+                        .border_l_1()
+                        .border_color(theme.border_strong.opacity(0.55))
+                        .child(row)
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                }
             })
             .collect();
 
@@ -566,6 +599,7 @@ impl WorkspaceView {
         let has_group_filter = !state.group_filter.trim().is_empty();
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -574,22 +608,26 @@ impl WorkspaceView {
             .bg(theme.sidebar_bg)
             .border_r_1()
             .border_color(theme.border_subtle)
-            // Top smart views
+            // Top 2x2 Smart Overview Tiles
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .px(px(10.0))
-                    .pt(px(12.0))
-                    .pb(px(10.0))
+                    .gap(px(6.0))
+                    .p(px(12.0))
                     .border_b_1()
                     .border_color(theme.border_subtle)
-                    .child(all_row)
-                    .child(online_row)
-                    .child(fav_row)
-                    .child(recent_row)
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(6.0))
+                            .child(all_tile)
+                            .child(fav_tile)
+                            .child(online_tile)
+                            .child(recent_tile),
+                    )
                     .children(config_row),
             )
             // Group tree section header + quick filter
@@ -598,16 +636,16 @@ impl WorkspaceView {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(7.0))
-                    .px(px(10.0))
-                    .pt(px(10.0))
-                    .pb(px(6.0))
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .pt(px(11.0))
+                    .pb(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px(px(4.0))
+                            .px(px(2.0))
                             .child(
                                 div()
                                     .flex()
@@ -615,14 +653,15 @@ impl WorkspaceView {
                                     .gap(px(5.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_muted)
-                                            .child("主机分组"),
+                                            .text_color(theme.text_secondary)
+                                            .child("资产分组"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .font_family(mono)
+                                            .text_size(px(11.0))
                                             .text_color(theme.text_muted)
                                             .child(format!("({total_groups})")),
                                     ),
@@ -631,7 +670,7 @@ impl WorkspaceView {
                                 ui::row_action(
                                     theme,
                                     "nav-new-group",
-                                    "+ 新建",
+                                    "+ 新建分组",
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         let st = &mut this.ssh_manager;
@@ -643,16 +682,17 @@ impl WorkspaceView {
                                         cx.notify();
                                     }),
                                 )
-                                .h(px(21.0))
-                                .px(px(7.0)),
+                                .h(px(23.0))
+                                .px(px(8.0)),
                             ),
                     )
                     .child(
                         ui::input_box(theme, group_filter_active)
                             .id("host-group-filter")
-                            .h(px(28.0))
-                            .px(px(8.0))
+                            .h(px(31.0))
+                            .px(px(9.0))
                             .gap(px(6.0))
+                            .bg(theme.card_bg)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -662,12 +702,12 @@ impl WorkspaceView {
                                     cx.notify();
                                 }),
                             )
-                            .child(icon(Icons::SEARCH, px(11.5), theme.text_muted))
+                            .child(icon(Icons::SEARCH, px(12.0), theme.text_muted))
                             .child(self.render_field(
                                 Field::HostGroupFilter,
                                 &state.group_filter,
-                                "筛选分组…",
-                                12.5,
+                                "快速筛选分组…",
+                                13.0,
                                 cx,
                             ))
                             .when(has_group_filter, |el| {
@@ -694,7 +734,7 @@ impl WorkspaceView {
                             }),
                     ),
             )
-            // Scrollable group tree
+            // Scrollable spacious group tree
             .child(
                 div()
                     .id("host-nav-groups")
@@ -703,12 +743,11 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(8.0))
-                    .pb(px(12.0))
+                    .px(px(10.0))
+                    .pb(px(14.0))
                     .gap(px(2.0))
                     .children(group_rows)
                     .when(has_group_filter && total_groups > 0, |el| {
-                        // Show empty hint if group filter matched nothing.
                         let any_match = !visible_nav_groups(
                             &stored_groups,
                             &state.group_filter,
@@ -721,13 +760,14 @@ impl WorkspaceView {
                                     .px_3()
                                     .py_4()
                                     .text_center()
-                                    .text_size(px(11.5))
+                                    .text_size(px(12.0))
                                     .text_color(theme.text_muted)
                                     .child("没有匹配的分组"),
                             )
                         })
                     }),
             )
+            .child(self.render_list_edge(ListEdge::SshNav, cx))
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1199,7 +1239,7 @@ impl WorkspaceView {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Card Grid View (Default)
+    // Compact Two-Line Card Grid View (Default — 68px high, 4+ cols, hover quick actions)
     // ---------------------------------------------------------------------------------------------
 
     fn render_host_card_grid(
@@ -1210,7 +1250,7 @@ impl WorkspaceView {
     ) -> Div {
         let cols = ((canvas_w + GRID_CARD_GAP) / (GRID_CARD_MIN_W + GRID_CARD_GAP))
             .floor()
-            .clamp(1.0, 5.0) as u16;
+            .clamp(1.0, 6.0) as u16;
         let cards: Vec<AnyElement> = snap
             .visible_hosts
             .iter()
@@ -1239,6 +1279,7 @@ impl WorkspaceView {
         let state = &self.ssh_manager;
         let is_live = snap.live_ids.contains(&host.id);
         let is_rdp = host.protocol == HostProtocol::Rdp;
+        let is_bastion = !is_rdp && host.bastion_mode != BastionMode::Direct;
         let is_own = can_be_picked(host);
         let is_picking = self.is_picking();
         let is_ticked = is_picking && state.picks.has(&host.id);
@@ -1260,20 +1301,52 @@ impl WorkspaceView {
             .unwrap_or("#268bd2");
         let group_leaf = display_group_leaf(&host.group);
 
-        let status_dot = ui::dot(
-            7.0,
-            if is_live {
-                theme.accent_green
-            } else {
-                theme.border_strong
-            },
-        );
+        // 34x34 Protocol Color Tile + Live Green Corner Dot
+        let (tile_bg, tile_fg, tile_svg) = if is_rdp {
+            (
+                theme.accent_purple.opacity(0.15),
+                theme.accent_purple,
+                Icons::MONITOR,
+            )
+        } else if is_bastion {
+            (
+                theme.accent_cyan.opacity(0.16),
+                theme.accent_cyan,
+                Icons::SHIELD,
+            )
+        } else {
+            (theme.chosen_bg, theme.chosen_text, Icons::TERMINAL)
+        };
+        let proto_tile = div()
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .size(px(34.0))
+            .rounded(px(8.5))
+            .bg(tile_bg)
+            .child(icon(tile_svg, px(15.0), tile_fg))
+            .when(is_live, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(-2.5))
+                        .right(px(-2.5))
+                        .size(px(9.5))
+                        .rounded_full()
+                        .bg(theme.accent_green)
+                        .border_2()
+                        .border_color(theme.card_bg),
+                )
+            });
+
         let leading: AnyElement = if is_own {
             let pick_host = host.clone();
             self.tickable(
                 ("va-card-tick", i),
                 hover.clone(),
-                status_dot,
+                proto_tile,
                 ui::checkbox(theme, is_ticked),
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
@@ -1288,19 +1361,19 @@ impl WorkspaceView {
             )
             .into_any_element()
         } else {
-            status_dot.into_any_element()
+            proto_tile.into_any_element()
         };
 
-        let fav_id = host.id.clone();
         let is_fav = host.favorite;
+        let fav_id = host.id.clone();
         let star_btn = div()
             .id(("va-card-fav", i))
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .size(px(24.0))
-            .rounded(px(6.0))
+            .size(px(22.0))
+            .rounded(px(5.0))
             .cursor_pointer()
             .hover(move |s| s.bg(theme.hover_bg))
             .tooltip(make_tooltip(
@@ -1321,8 +1394,8 @@ impl WorkspaceView {
             .child(
                 div()
                     .when(!is_fav, |el| {
-                        el.opacity(0.4)
-                            .group_hover(hover.clone(), |s| s.opacity(1.0))
+                        el.opacity(0.35)
+                            .group_hover(hover.clone(), |s| s.opacity(0.95))
                     })
                     .child(icon(
                         if is_fav {
@@ -1330,7 +1403,7 @@ impl WorkspaceView {
                         } else {
                             Icons::STAR
                         },
-                        px(13.5),
+                        px(13.0),
                         if is_fav {
                             star_gold(theme)
                         } else {
@@ -1344,17 +1417,18 @@ impl WorkspaceView {
         let copy_addr = host.host.clone();
         let files_host = host.clone();
         let connect_host = host.clone();
-        let connect_hover: SharedString = format!("va-card-connect-{i}").into();
 
         div()
             .id(("va-card", i))
             .group(hover.clone())
+            .relative()
             .flex()
-            .flex_col()
-            .justify_between()
+            .items_start()
             .gap(px(10.0))
             .min_w_0()
-            .p(px(14.0))
+            .h(px(76.0))
+            .px(px(12.0))
+            .py(px(10.0))
             .rounded(px(11.0))
             .cursor_pointer()
             .bg(theme.card_bg)
@@ -1392,68 +1466,63 @@ impl WorkspaceView {
                 MouseButton::Right,
                 cx.listener(move |this, ev, _, cx| this.open_host_menu(&menu_host, ev, cx)),
             )
-            // Top: status + name + badges + star, then monospace address
+            .child(div().pt(px(2.0)).child(leading))
+            // Full-width content stack: Title+Star, Monospace Address, Subtle Group Meta
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .justify_between()
+                    .h_full()
+                    .flex_1()
                     .min_w_0()
+                    // Row 1: Host Name (gets full width!) + Badges + Star
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(5.0))
                             .min_w_0()
-                            .child(leading)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(13.5))
+                                    .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_command)
                                     .child(host.name.clone()),
                             )
                             .when(is_prod, |el| el.child(ui::production_tag(theme)))
-                            .child(protocol_chip(theme, host))
+                            .children(host_badge(theme, host))
                             .child(star_btn),
                     )
+                    // Row 2: Unobstructed Monospace Address
                     .child(
                         div()
-                            .pl(px(14.0))
                             .min_w_0()
                             .truncate()
                             .font_family(self.settings.font_family.clone())
                             .text_size(px(11.5))
                             .text_color(theme.text_secondary)
                             .child(host.display_address()),
-                    ),
-            )
-            // Bottom: group + tunnel/recent meta | quick actions
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .pt(px(9.0))
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
+                    )
+                    // Row 3: Subtle Group Dot + Group Name + Tunnel/Recent (replaced by actions on hover)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .min_w_0()
-                            .flex_1()
-                            .child(ui::dot(6.0, rgb(parse_hex_rgb(group_hex, 0x268bd2))))
+                            .when(!is_picking, |el| {
+                                el.group_hover(hover.clone(), |s| s.opacity(0.18))
+                            })
+                            .child(ui::dot(5.5, rgb(parse_hex_rgb(group_hex, 0x268bd2))))
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(theme.text_muted)
                                     .child(group_leaf),
                             )
@@ -1464,10 +1533,9 @@ impl WorkspaceView {
                                         .flex()
                                         .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(3.0))
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
+                                        .gap(px(2.5))
+                                        .px(px(4.5))
+                                        .rounded(px(3.5))
                                         .bg(theme.accent_green.opacity(0.14))
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
@@ -1476,7 +1544,7 @@ impl WorkspaceView {
                                             format!("{tunnel_count} 条常驻隧道运行中"),
                                             theme,
                                         ))
-                                        .child(icon(Icons::LINK, px(10.0), theme.accent_green))
+                                        .child(icon(Icons::LINK, px(9.5), theme.accent_green))
                                         .child(tunnel_count.to_string()),
                                 )
                             })
@@ -1491,83 +1559,76 @@ impl WorkspaceView {
                                     )
                                 })
                             }),
-                    )
-                    .when(!is_picking, |el| {
-                        el.child(
+                    ),
+            )
+            // Bottom-Right Hover Quick Actions (never hides Host Name, Star, or IP!)
+            .when(!is_picking, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .right(px(8.0))
+                        .bottom(px(6.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.5))
+                        .pl(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(theme.card_bg)
+                        .opacity(0.0)
+                        .group_hover(hover, |s| s.opacity(1.0))
+                        .child(ui::icon_btn(
+                            theme,
+                            format!("va-card-copy-{i}"),
+                            Icons::COPY,
+                            "复制地址",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_text(copy_addr.clone(), "已复制地址", cx);
+                            }),
+                        ))
+                        .when(!is_rdp, |el| {
+                            el.child(ui::icon_btn(
+                                theme,
+                                format!("va-card-sftp-{i}"),
+                                Icons::FOLDER,
+                                "打开 SFTP 文件",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_files_of(files_host.clone(), cx);
+                                }),
+                            ))
+                        })
+                        .child(
                             div()
+                                .id(("va-card-connect", i))
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap(px(3.0))
-                                .child(ui::icon_btn(
-                                    theme,
-                                    format!("va-card-copy-{i}"),
-                                    Icons::COPY,
-                                    "复制地址",
-                                    false,
+                                .h(px(22.0))
+                                .px(px(9.0))
+                                .rounded(px(5.5))
+                                .cursor_pointer()
+                                .bg(theme.accent_fill)
+                                .hover(|s| s.opacity(0.9))
+                                .on_mouse_down(
+                                    MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.copy_text(copy_addr.clone(), "已复制地址", cx);
+                                        this.connect_from_page(connect_host.clone(), cx);
                                     }),
-                                ))
-                                .when(!is_rdp, |el| {
-                                    el.child(ui::icon_btn(
-                                        theme,
-                                        format!("va-card-sftp-{i}"),
-                                        Icons::FOLDER,
-                                        "打开 SFTP 文件",
-                                        false,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_files_of(files_host.clone(), cx);
-                                        }),
-                                    ))
-                                })
+                                )
                                 .child(
                                     div()
-                                        .id(("va-card-connect", i))
-                                        .group(connect_hover.clone())
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .h(px(24.0))
-                                        .px(px(9.0))
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .bg(theme.chosen_bg)
-                                        .hover(move |s| s.bg(theme.accent_fill))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.connect_from_page(connect_host.clone(), cx);
-                                            }),
-                                        )
-                                        .child(
-                                            svg()
-                                                .data(Icons::PLAY)
-                                                .size(px(10.5))
-                                                .flex_shrink_0()
-                                                .text_color(theme.chosen_text)
-                                                .group_hover(connect_hover.clone(), move |s| {
-                                                    s.text_color(theme.accent_fg)
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.chosen_text)
-                                                .group_hover(connect_hover, move |s| {
-                                                    s.text_color(theme.accent_fg)
-                                                })
-                                                .child("连接"),
-                                        ),
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent_fg)
+                                        .child("连接"),
                                 ),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -5,8 +5,8 @@ use term_mcp::McpConfig;
 
 use crate::shortcuts::ShortcutMap;
 use crate::side_panels::{
-    HOSTS_PANEL_MAX_W, HOSTS_PANEL_MIN_W, HOSTS_PANEL_W, WINDOWS_PANEL_MAX_W, WINDOWS_PANEL_MIN_W,
-    WINDOWS_PANEL_W,
+    HOSTS_PANEL_MAX_W, HOSTS_PANEL_MIN_W, HOSTS_PANEL_W, SSH_NAV_MAX_W, SSH_NAV_MIN_W, SSH_NAV_W,
+    WINDOWS_PANEL_MAX_W, WINDOWS_PANEL_MIN_W, WINDOWS_PANEL_W,
 };
 use crate::wallpaper::BackgroundSettings;
 
@@ -311,6 +311,8 @@ pub struct AppSettings {
     pub windows_panel_w: f32,
     /// How wide the list of hosts has been dragged.
     pub hosts_panel_w: f32,
+    /// How wide the left navigation tree on the dedicated Host Manager page has been dragged.
+    pub ssh_nav_w: f32,
     /// What a new window shows until something is run in it, which can be nothing at all.
     #[serde(deserialize_with = "known_names")]
     pub start_parts: Vec<StartPart>,
@@ -384,6 +386,7 @@ impl Default for AppSettings {
             window_list_folded: false,
             windows_panel_w: WINDOWS_PANEL_W,
             hosts_panel_w: HOSTS_PANEL_W,
+            ssh_nav_w: SSH_NAV_W,
             start_parts: StartPart::ALL.to_vec(),
             show_ssh_telemetry: true,
             monitor_place: MonitorPlace::default(),
@@ -443,6 +446,7 @@ impl AppSettings {
         self.hosts_panel_w = self
             .hosts_panel_w
             .clamp(HOSTS_PANEL_MIN_W, HOSTS_PANEL_MAX_W);
+        self.ssh_nav_w = self.ssh_nav_w.clamp(SSH_NAV_MIN_W, SSH_NAV_MAX_W);
         self.font_size = self.font_size.clamp(10.0, 24.0);
         self.line_height_ratio = self.line_height_ratio.clamp(1.2, 2.0);
         if self.font_family.trim().is_empty() {
