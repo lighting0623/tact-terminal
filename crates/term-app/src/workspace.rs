@@ -820,6 +820,28 @@ impl WorkspaceView {
                     view.open_settings_tab(Some(SettingsCategory::Updates), cx);
                     view.check_for_updates(true, cx);
                 }
+                "settings:updates:demo" => {
+                    if std::env::var("TACT_DEV_DARK").ok().as_deref() == Some("1") {
+                        view.settings.theme_mode = ThemePreference::Dark;
+                        view.refresh_active_theme();
+                    } else if std::env::var("TACT_DEV_LIGHT").ok().as_deref() == Some("1") {
+                        view.settings.theme_mode = ThemePreference::Light;
+                        view.settings.light_theme = "one_light".to_string();
+                        view.refresh_active_theme();
+                    }
+                    view.open_settings_tab(Some(SettingsCategory::Updates), cx);
+                    view.update_state.available = Some(crate::updater::AvailableUpdate {
+                        version: "1.0.3".into(),
+                        pub_date: "2026-12-31T09:16:13+00:00".into(),
+                        mandatory: false,
+                        notes: "### 本次更新\n- **主机管理全面重构（卡片工作台 + 收藏）**：升级为「左侧固定智能视图与多级分组树 + 右侧高密度卡片网格」布局，支持已保存主机与 `~/.ssh/config` 主机持久化星标收藏\n- **终端直敲 `ssh` 原生单通道接管**：在终端直接输入 `ssh user@host` 时自动接入原生 SSH 引擎，一次认证同时复用终端、SFTP 文件传输、实时监控与常驻隧道；同步支持嵌套 `ssh` / `sudo -i` / `docker exec -it` 块状输出\n- **远程补全与路径联想精准度修复**：修复 `exit` 误联想 `exitsnoop-bpfcc`，路径参数优先匹配当前目录真实文件，历史建议保留远程 `~/.ssh/config` 主机补全\n  - 详情参见 [GitHub Releases](https://github.com/lighting0623/tact-terminal/releases)\n> 升级前自动完成 SHA-256 完整性校验。".into(),
+                        download_url: "https://github.com/lighting0623/tact-terminal/releases/download/v1.0.3/Tact-1.0.3-macos-arm64.dmg".into(),
+                        filename: "Tact-1.0.3-macos-arm64.dmg".into(),
+                        sha256: "0934b95694f40f840123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                        size: 14_155_776,
+                        platform_key: "darwin-aarch64".into(),
+                    });
+                }
                 "ssh" | "ssh:bottom" | "ssh:drawer" | "ssh:table" => {
                     view.open_ssh_manager_page(None, cx);
                     if dev_page == "ssh:drawer"

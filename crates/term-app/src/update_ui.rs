@@ -1,6 +1,11 @@
 //! Settings tab ("关于与更新") and interactive upgrade modal for Tact's in-app auto-updater.
 
-use gpui::{Context, Div, FontWeight, IntoElement, MouseButton, div, prelude::*, px};
+use std::ops::Range;
+
+use gpui::{
+    Context, Div, FontStyle, FontWeight, HighlightStyle, IntoElement, MouseButton,
+    StrikethroughStyle, StyledText, UnderlineStyle, div, prelude::*, px,
+};
 use term_ssh::format_human_size;
 
 use crate::icons::{Icons, icon};
@@ -314,12 +319,15 @@ impl WorkspaceView {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child(format!("{}{size_note}", avail.pub_date)),
+                            .child(format!(
+                                "{}{size_note}",
+                                format_release_date(&avail.pub_date)
+                            )),
                     ),
                 )
                 .child(
                     div()
-                        .max_h(px(220.0))
+                        .max_h(px(300.0))
                         .id("settings-update-notes-scroll")
                         .overflow_y_scroll()
                         .p_3()
@@ -327,7 +335,11 @@ impl WorkspaceView {
                         .bg(theme.app_bg)
                         .border_1()
                         .border_color(theme.border_subtle)
-                        .child(render_release_notes(theme, &notes_text)),
+                        .child(render_release_notes(
+                            theme,
+                            &self.settings.font_family,
+                            &notes_text,
+                        )),
                 )
                 .children(progress_block)
                 .child(
@@ -647,7 +659,7 @@ impl WorkspaceView {
             )
             .child(
                 div()
-                    .max_h(px(240.0))
+                    .max_h(px(280.0))
                     .id("update-notes-scroll")
                     .overflow_y_scroll()
                     .p_3()
@@ -655,7 +667,11 @@ impl WorkspaceView {
                     .bg(theme.app_bg)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .child(render_release_notes(theme, &notes_text)),
+                    .child(render_release_notes(
+                        theme,
+                        &self.settings.font_family,
+                        &notes_text,
+                    )),
             )
             .children(progress)
             .when_some(st.error.clone(), |el, err| {
@@ -701,117 +717,557 @@ impl WorkspaceView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineSpanKind {
+    Bold,
+    Italic,
+    Code,
+    BoldCode,
+    Strike,
+    Link,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ReleaseNoteRow {
-    Heading(String),
+struct InlineParsed {
+    text: String,
+    spans: Vec<(Range<usize>, InlineSpanKind)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReleaseNoteBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
     Bullet {
+        indent: usize,
         title: Option<String>,
         body: String,
     },
+    Ordered {
+        number: String,
+        title: Option<String>,
+        body: String,
+    },
+    Quote(String),
+    CodeBlock {
+        lang: Option<String>,
+        code: String,
+    },
+    Divider,
     Paragraph(String),
 }
 
-fn clean_inline_markdown(raw: &str) -> String {
-    raw.replace("**", "").replace('`', "").trim().to_string()
+fn format_release_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+    }
+    trimmed.to_string()
 }
 
-fn parse_release_notes(raw: &str) -> Vec<ReleaseNoteRow> {
-    let mut rows = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+/// Find the byte offset of `marker` in `s` starting at `from`, skipping over inline backtick spans
+/// so `` **`** `` does not terminate bold formatting early.
+fn find_closing_marker(s: &str, from: usize, marker: &str) -> Option<usize> {
+    let mut i = from;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with(marker) {
+            return Some(i);
+        }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(close_rel) = after.find('`')
+        {
+            i += 1 + close_rel + 1;
             continue;
         }
-        if let Some(heading) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
+        let ch_len = rest.chars().next()?.len_utf8();
+        i += ch_len;
+    }
+    None
+}
+
+fn find_closing_italic(s: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < s.len() {
+        let rest = &s[i..];
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(close_rel) = after.find('`')
         {
-            let clean = clean_inline_markdown(heading);
-            if !clean.is_empty() {
-                rows.push(ReleaseNoteRow::Heading(clean));
+            i += 1 + close_rel + 1;
+            continue;
+        }
+        if rest.starts_with("**") {
+            i += 2;
+            continue;
+        }
+        if rest.starts_with('*') {
+            let prev = s[..i].chars().next_back();
+            if prev.is_some_and(|c| !c.is_whitespace()) {
+                return Some(i);
+            }
+        }
+        let ch_len = rest.chars().next()?.len_utf8();
+        i += ch_len;
+    }
+    None
+}
+
+fn parse_markdown_link(s: &str) -> Option<(&str, usize)> {
+    let rest = s.strip_prefix('[')?;
+    let close_bracket = rest.find(']')?;
+    let label = &rest[..close_bracket];
+    if label.is_empty() || label.contains('[') {
+        return None;
+    }
+    let after_bracket = &rest[close_bracket + 1..];
+    let url_rest = after_bracket.strip_prefix('(')?;
+    let close_paren = url_rest.find(')')?;
+    let url = url_rest[..close_paren].trim();
+    let valid_url = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with('/')
+        || url.starts_with("./")
+        || url.starts_with('#');
+    if !valid_url {
+        return None;
+    }
+    let consumed = 1 + close_bracket + 2 + close_paren + 1;
+    Some((label, consumed))
+}
+
+fn push_span_merged(
+    spans: &mut Vec<(Range<usize>, InlineSpanKind)>,
+    range: Range<usize>,
+    kind: InlineSpanKind,
+) {
+    if range.start >= range.end {
+        return;
+    }
+    if kind == InlineSpanKind::Bold
+        && let Some((prev_range, prev_kind)) = spans.last_mut()
+        && *prev_kind == InlineSpanKind::Bold
+        && prev_range.end == range.start
+    {
+        prev_range.end = range.end;
+        return;
+    }
+    spans.push((range, kind));
+}
+
+fn parse_inline_into(
+    raw: &str,
+    in_bold: bool,
+    out: &mut String,
+    spans: &mut Vec<(Range<usize>, InlineSpanKind)>,
+) {
+    let mut i = 0;
+    while i < raw.len() {
+        let rest = &raw[i..];
+
+        // 1. Backslash escapes
+        if let Some(after) = rest.strip_prefix('\\')
+            && let Some(ch) = after.chars().next()
+            && matches!(ch, '\\' | '*' | '`' | '[' | ']' | '~' | '_')
+        {
+            let start = out.len();
+            out.push(ch);
+            if in_bold {
+                push_span_merged(spans, start..out.len(), InlineSpanKind::Bold);
+            }
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+
+        // 2. Inline code `...` (content emitted verbatim, never parses inner delimiters)
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(close_rel) = after.find('`')
+        {
+            let inner = &after[..close_rel];
+            if !inner.is_empty() {
+                let start = out.len();
+                out.push_str(inner);
+                let kind = if in_bold {
+                    InlineSpanKind::BoldCode
+                } else {
+                    InlineSpanKind::Code
+                };
+                push_span_merged(spans, start..out.len(), kind);
+            }
+            i += 1 + close_rel + 1;
+            continue;
+        }
+
+        // 3. Bold **...** (recursively parses inner `code` spans as BoldCode)
+        if !in_bold
+            && rest.starts_with("**")
+            && let Some(close_at) = find_closing_marker(rest, 2, "**")
+            && close_at > 2
+        {
+            let inner = &rest[2..close_at];
+            parse_inline_into(inner, true, out, spans);
+            i += close_at + 2;
+            continue;
+        }
+
+        // 4. Strikethrough ~~...~~
+        if rest.starts_with("~~")
+            && let Some(close_at) = find_closing_marker(rest, 2, "~~")
+            && close_at > 2
+        {
+            let inner = &rest[2..close_at];
+            let start = out.len();
+            out.push_str(inner);
+            push_span_merged(spans, start..out.len(), InlineSpanKind::Strike);
+            i += close_at + 2;
+            continue;
+        }
+
+        // 5. Link [label](url)
+        if rest.starts_with('[')
+            && let Some((label, consumed)) = parse_markdown_link(rest)
+        {
+            let start = out.len();
+            out.push_str(label);
+            push_span_merged(spans, start..out.len(), InlineSpanKind::Link);
+            i += consumed;
+            continue;
+        }
+
+        // 6. Italic *...* (single underscore intentionally ignored to preserve identifiers)
+        if !in_bold
+            && rest.starts_with('*')
+            && !rest.starts_with("**")
+            && rest[1..].chars().next().is_some_and(|c| !c.is_whitespace())
+            && let Some(close_at) = find_closing_italic(rest, 1)
+            && close_at > 1
+        {
+            let inner = &rest[1..close_at];
+            let start = out.len();
+            out.push_str(inner);
+            push_span_merged(spans, start..out.len(), InlineSpanKind::Italic);
+            i += close_at + 1;
+            continue;
+        }
+
+        // 7. Plain character
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let start = out.len();
+        out.push(ch);
+        if in_bold {
+            push_span_merged(spans, start..out.len(), InlineSpanKind::Bold);
+        }
+        i += ch.len_utf8();
+    }
+}
+
+fn parse_inline_markdown(raw: &str) -> InlineParsed {
+    let mut text = String::with_capacity(raw.len());
+    let mut spans = Vec::new();
+    parse_inline_into(raw, false, &mut text, &mut spans);
+    InlineParsed { text, spans }
+}
+
+fn render_inline_markdown(theme: crate::theme::Theme, raw: &str, base_bold: bool) -> StyledText {
+    let parsed = parse_inline_markdown(raw);
+    let highlights = parsed.spans.into_iter().map(|(range, kind)| {
+        let style = match kind {
+            InlineSpanKind::Bold => HighlightStyle {
+                color: Some(theme.text_primary),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..HighlightStyle::default()
+            },
+            InlineSpanKind::Italic => HighlightStyle {
+                font_style: Some(FontStyle::Italic),
+                ..HighlightStyle::default()
+            },
+            InlineSpanKind::Code => HighlightStyle {
+                color: Some(theme.chosen_text),
+                background_color: Some(theme.chosen_bg),
+                font_weight: Some(if base_bold {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                }),
+                ..HighlightStyle::default()
+            },
+            InlineSpanKind::BoldCode => HighlightStyle {
+                color: Some(theme.chosen_text),
+                background_color: Some(theme.chosen_bg),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..HighlightStyle::default()
+            },
+            InlineSpanKind::Strike => HighlightStyle {
+                color: Some(theme.text_muted),
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.text_muted),
+                }),
+                ..HighlightStyle::default()
+            },
+            InlineSpanKind::Link => HighlightStyle {
+                color: Some(theme.accent_blue),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.accent_blue),
+                    wavy: false,
+                }),
+                ..HighlightStyle::default()
+            },
+        };
+        (range, style)
+    });
+    StyledText::new(parsed.text).with_highlights(highlights)
+}
+
+fn split_bold_lead(item: &str) -> (Option<String>, String) {
+    let item = item.trim();
+    if item.starts_with("**")
+        && let Some(close_at) = find_closing_marker(item, 2, "**")
+        && close_at > 2
+    {
+        let title = item[2..close_at].trim();
+        let tail = item[close_at + 2..].trim_start();
+        if !title.is_empty() {
+            if let Some(body) = tail.strip_prefix('：').or_else(|| tail.strip_prefix(':')) {
+                return (Some(title.to_string()), body.trim().to_string());
+            }
+            if tail.is_empty() {
+                return (Some(title.to_string()), String::new());
+            }
+        }
+    }
+    (None, item.to_string())
+}
+
+fn is_divider_line(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 3 {
+        return false;
+    }
+    let first = compact.chars().next().unwrap_or(' ');
+    matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+}
+
+fn parse_ordered_item(trimmed: &str) -> Option<(String, &str)> {
+    let digit_end = trimmed.find(|c: char| !c.is_ascii_digit())?;
+    if digit_end == 0 {
+        return None;
+    }
+    let rest = trimmed[digit_end..].strip_prefix(". ")?;
+    Some((trimmed[..digit_end].to_string(), rest.trim()))
+}
+
+fn parse_release_notes(raw: &str) -> Vec<ReleaseNoteBlock> {
+    let mut blocks = Vec::new();
+    let mut code_fence: Option<(Option<String>, Vec<String>)> = None;
+    let mut quote_lines: Vec<String> = Vec::new();
+
+    let flush_quote = |quote_lines: &mut Vec<String>, blocks: &mut Vec<ReleaseNoteBlock>| {
+        if !quote_lines.is_empty() {
+            blocks.push(ReleaseNoteBlock::Quote(quote_lines.join("\n")));
+            quote_lines.clear();
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+
+        if let Some((lang, mut lines)) = code_fence.take() {
+            if trimmed.starts_with("```") {
+                blocks.push(ReleaseNoteBlock::CodeBlock {
+                    lang,
+                    code: lines.join("\n"),
+                });
+            } else {
+                lines.push(line.to_string());
+                code_fence = Some((lang, lines));
             }
             continue;
         }
+
+        if let Some(after) = trimmed.strip_prefix("```") {
+            flush_quote(&mut quote_lines, &mut blocks);
+            let lang = after.trim();
+            let lang = (!lang.is_empty()).then(|| lang.to_string());
+            code_fence = Some((lang, Vec::new()));
+            continue;
+        }
+
+        if let Some(quote) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| (trimmed == ">").then_some(""))
+        {
+            let q = quote.trim();
+            if !q.is_empty() {
+                quote_lines.push(q.to_string());
+            }
+            continue;
+        }
+        flush_quote(&mut quote_lines, &mut blocks);
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if is_divider_line(trimmed) {
+            blocks.push(ReleaseNoteBlock::Divider);
+            continue;
+        }
+
+        let heading = trimmed
+            .strip_prefix("#### ")
+            .map(|t| (4u8, t))
+            .or_else(|| trimmed.strip_prefix("### ").map(|t| (3u8, t)))
+            .or_else(|| trimmed.strip_prefix("## ").map(|t| (2u8, t)))
+            .or_else(|| trimmed.strip_prefix("# ").map(|t| (1u8, t)));
+        if let Some((level, text)) = heading {
+            let text = text.trim();
+            if !text.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading {
+                    level,
+                    text: text.to_string(),
+                });
+            }
+            continue;
+        }
+
+        let indent_cols: usize = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 2 } else { 1 })
+            .sum();
+        let indent = usize::from(indent_cols >= 2);
+
         if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
             .or_else(|| trimmed.strip_prefix("• "))
         {
-            let item = item.trim();
-            if let Some(rest) = item.strip_prefix("**")
-                && let Some((title, tail)) = rest.split_once("**")
-            {
-                let title = clean_inline_markdown(title);
-                let body = clean_inline_markdown(
-                    tail.trim_start_matches(['：', ':']).trim(),
-                );
-                if !title.is_empty() {
-                    rows.push(ReleaseNoteRow::Bullet {
-                        title: Some(title),
-                        body,
-                    });
-                    continue;
-                }
-            }
-            let body = clean_inline_markdown(item);
-            if !body.is_empty() {
-                rows.push(ReleaseNoteRow::Bullet { title: None, body });
+            let (title, body) = split_bold_lead(item);
+            if title.is_some() || !body.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet {
+                    indent,
+                    title,
+                    body,
+                });
             }
             continue;
         }
-        let para = clean_inline_markdown(trimmed);
-        if !para.is_empty() {
-            rows.push(ReleaseNoteRow::Paragraph(para));
+
+        if let Some((number, item)) = parse_ordered_item(trimmed) {
+            let (title, body) = split_bold_lead(item);
+            if title.is_some() || !body.is_empty() {
+                blocks.push(ReleaseNoteBlock::Ordered {
+                    number,
+                    title,
+                    body,
+                });
+            }
+            continue;
         }
+
+        blocks.push(ReleaseNoteBlock::Paragraph(trimmed.to_string()));
     }
-    rows
+
+    flush_quote(&mut quote_lines, &mut blocks);
+    if let Some((lang, lines)) = code_fence {
+        blocks.push(ReleaseNoteBlock::CodeBlock {
+            lang,
+            code: lines.join("\n"),
+        });
+    }
+
+    blocks
 }
 
-fn render_release_notes(theme: crate::theme::Theme, raw: &str) -> Div {
-    let rows = parse_release_notes(raw);
+fn render_note_item_body(theme: crate::theme::Theme, title: Option<String>, body: String) -> Div {
+    let mut content = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0));
+    if let Some(title) = title {
+        content = content.child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(19.0))
+                .text_color(theme.text_primary)
+                .child(render_inline_markdown(theme, &title, true)),
+        );
+        if !body.is_empty() {
+            content = content.child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(18.5))
+                    .text_color(theme.text_secondary)
+                    .child(render_inline_markdown(theme, &body, false)),
+            );
+        }
+    } else {
+        content = content.child(
+            div()
+                .text_size(px(12.5))
+                .line_height(px(19.5))
+                .text_color(theme.text_primary)
+                .child(render_inline_markdown(theme, &body, false)),
+        );
+    }
+    content
+}
+
+fn render_release_notes(theme: crate::theme::Theme, mono_font: &str, raw: &str) -> Div {
+    let blocks = parse_release_notes(raw);
     let mut list = div().flex().flex_col().gap_2();
-    for (idx, row) in rows.into_iter().enumerate() {
-        match row {
-            ReleaseNoteRow::Heading(title) => {
+    for (idx, block) in blocks.into_iter().enumerate() {
+        match block {
+            ReleaseNoteBlock::Heading { level, text } => {
+                let size = if level <= 2 { 13.5 } else { 12.5 };
                 list = list.child(
                     div()
-                        .when(idx > 0, |d| d.pt_1())
-                        .text_size(px(12.5))
+                        .when(idx > 0, |d| d.pt_1p5())
+                        .text_size(px(size))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(size + 6.0))
                         .text_color(theme.text_primary)
-                        .child(title),
+                        .child(render_inline_markdown(theme, &text, true)),
                 );
             }
-            ReleaseNoteRow::Bullet { title, body } => {
-                let mut content = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0));
-                if let Some(title) = title {
-                    content = content.child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(px(18.0))
-                            .text_color(theme.text_primary)
-                            .child(title),
-                    );
-                    if !body.is_empty() {
-                        content = content.child(
+            ReleaseNoteBlock::Bullet {
+                indent,
+                title,
+                body,
+            } => {
+                let is_sub = indent > 0;
+                list = list.child(
+                    div()
+                        .when(is_sub, |d| d.pl_4())
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
                             div()
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(theme.text_secondary)
-                                .child(body),
-                        );
-                    }
-                } else {
-                    content = content.child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(19.0))
-                            .text_color(theme.text_primary)
-                            .child(body),
-                    );
-                }
+                                .mt(px(if is_sub { 7.5 } else { 7.0 }))
+                                .w(px(if is_sub { 4.0 } else { 5.0 }))
+                                .h(px(if is_sub { 4.0 } else { 5.0 }))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if is_sub {
+                                    theme.text_muted
+                                } else {
+                                    theme.accent_warp
+                                }),
+                        )
+                        .child(render_note_item_body(theme, title, body)),
+                );
+            }
+            ReleaseNoteBlock::Ordered {
+                number,
+                title,
+                body,
+            } => {
                 list = list.child(
                     div()
                         .flex()
@@ -819,23 +1275,79 @@ fn render_release_notes(theme: crate::theme::Theme, raw: &str) -> Div {
                         .gap_2()
                         .child(
                             div()
-                                .mt(px(6.5))
-                                .w(px(5.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(theme.accent_warp),
+                                .min_w(px(16.0))
+                                .text_size(px(12.0))
+                                .line_height(px(19.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent_warp)
+                                .child(format!("{number}.")),
                         )
-                        .child(content),
+                        .child(render_note_item_body(theme, title, body)),
                 );
             }
-            ReleaseNoteRow::Paragraph(text) => {
+            ReleaseNoteBlock::Quote(text) => {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_stretch()
+                        .gap_2p5()
+                        .py_0p5()
+                        .child(
+                            div()
+                                .w(px(2.5))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme.accent_warp.opacity(0.6)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(18.5))
+                                .text_color(theme.text_secondary)
+                                .child(render_inline_markdown(theme, &text, false)),
+                        ),
+                );
+            }
+            ReleaseNoteBlock::CodeBlock { lang, code } => {
+                let mut block_el = div()
+                    .p_2p5()
+                    .rounded(px(6.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                if let Some(lang) = lang {
+                    block_el = block_el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .child(lang),
+                    );
+                }
+                block_el = block_el.child(
+                    div()
+                        .font_family(mono_font.to_string())
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(theme.text_primary)
+                        .child(code),
+                );
+                list = list.child(block_el);
+            }
+            ReleaseNoteBlock::Divider => {
+                list = list.child(div().my_1().h(px(1.0)).w_full().bg(theme.border_subtle));
+            }
+            ReleaseNoteBlock::Paragraph(text) => {
                 list = list.child(
                     div()
                         .text_size(px(12.5))
-                        .line_height(px(19.0))
+                        .line_height(px(19.5))
                         .text_color(theme.text_primary)
-                        .child(text),
+                        .child(render_inline_markdown(theme, &text, false)),
                 );
             }
         }
@@ -847,28 +1359,156 @@ fn render_release_notes(theme: crate::theme::Theme, raw: &str) -> Div {
 mod tests {
     use super::*;
 
+    fn assert_valid_spans(parsed: &InlineParsed) {
+        let mut prev_end = 0;
+        for (range, _) in &parsed.spans {
+            assert!(
+                range.start < range.end && range.end <= parsed.text.len(),
+                "invalid range {range:?} for {:?}",
+                parsed.text
+            );
+            assert!(
+                parsed.text.is_char_boundary(range.start),
+                "start not on char boundary: {range:?} in {:?}",
+                parsed.text
+            );
+            assert!(
+                parsed.text.is_char_boundary(range.end),
+                "end not on char boundary: {range:?} in {:?}",
+                parsed.text
+            );
+            assert!(
+                range.start >= prev_end,
+                "overlapping or unsorted range {range:?} after {prev_end}"
+            );
+            prev_end = range.end;
+        }
+    }
+
     #[test]
     fn parses_markdown_release_notes_into_structured_rows() {
         let md = "\
 ### 本次更新
-- **修复 SSH 常驻隧道列表不显示问题**：补全 `~/.ssh/config` 主机回退展示
-- 精简自动更新界面
+- **终端直敲 `ssh` 原生单通道接管**：自动接入原生引擎与 `~/.ssh/config` 主机回退
+  - 子项说明 `ls -la`
+- **修复**了某些问题
+1. **第一步**：安装完成
+> 引用说明 *重点*
+```sh
+tact --version
+```
+---
 普通说明文本";
-        let rows = parse_release_notes(md);
+        let blocks = parse_release_notes(md);
         assert_eq!(
-            rows,
+            blocks,
             vec![
-                ReleaseNoteRow::Heading("本次更新".into()),
-                ReleaseNoteRow::Bullet {
-                    title: Some("修复 SSH 常驻隧道列表不显示问题".into()),
-                    body: "补全 ~/.ssh/config 主机回退展示".into(),
+                ReleaseNoteBlock::Heading {
+                    level: 3,
+                    text: "本次更新".into(),
                 },
-                ReleaseNoteRow::Bullet {
+                ReleaseNoteBlock::Bullet {
+                    indent: 0,
+                    title: Some("终端直敲 `ssh` 原生单通道接管".into()),
+                    body: "自动接入原生引擎与 `~/.ssh/config` 主机回退".into(),
+                },
+                ReleaseNoteBlock::Bullet {
+                    indent: 1,
                     title: None,
-                    body: "精简自动更新界面".into(),
+                    body: "子项说明 `ls -la`".into(),
                 },
-                ReleaseNoteRow::Paragraph("普通说明文本".into()),
+                ReleaseNoteBlock::Bullet {
+                    indent: 0,
+                    title: None,
+                    body: "**修复**了某些问题".into(),
+                },
+                ReleaseNoteBlock::Ordered {
+                    number: "1".into(),
+                    title: Some("第一步".into()),
+                    body: "安装完成".into(),
+                },
+                ReleaseNoteBlock::Quote("引用说明 *重点*".into()),
+                ReleaseNoteBlock::CodeBlock {
+                    lang: Some("sh".into()),
+                    code: "tact --version".into(),
+                },
+                ReleaseNoteBlock::Divider,
+                ReleaseNoteBlock::Paragraph("普通说明文本".into()),
             ]
         );
+    }
+
+    #[test]
+    fn parses_inline_markdown_with_sorted_non_overlapping_utf8_spans() {
+        // Nested code inside bold (exact pattern from Tact v1.0.3 release notes)
+        let title = parse_inline_markdown("终端直敲 `ssh` 原生单通道接管");
+        assert_valid_spans(&title);
+        assert_eq!(title.text, "终端直敲 ssh 原生单通道接管");
+        let code_slice = &title.text[title.spans[0].0.clone()];
+        assert_eq!(
+            (code_slice, title.spans[0].1),
+            ("ssh", InlineSpanKind::Code)
+        );
+
+        let bold_nested = parse_inline_markdown("**终端直敲 `ssh` 原生单通道接管**");
+        assert_valid_spans(&bold_nested);
+        assert_eq!(bold_nested.text, "终端直敲 ssh 原生单通道接管");
+        let kinds: Vec<(&str, InlineSpanKind)> = bold_nested
+            .spans
+            .iter()
+            .map(|(r, k)| (&bold_nested.text[r.clone()], *k))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("终端直敲 ", InlineSpanKind::Bold),
+                ("ssh", InlineSpanKind::BoldCode),
+                (" 原生单通道接管", InlineSpanKind::Bold),
+            ]
+        );
+
+        // Mixed CJK + ASCII: identifiers with underscores, strike, italic, link, inline code
+        let mixed = parse_inline_markdown(
+            "保留 id_ed25519_key 与 `~/.ssh/config`，移除 ~~旧提示~~，详见 *重点* 与 [GitHub](https://github.com/lighting0623/tact-terminal)",
+        );
+        assert_valid_spans(&mixed);
+        assert_eq!(
+            mixed.text,
+            "保留 id_ed25519_key 与 ~/.ssh/config，移除 旧提示，详见 重点 与 GitHub"
+        );
+        let mixed_kinds: Vec<(&str, InlineSpanKind)> = mixed
+            .spans
+            .iter()
+            .map(|(r, k)| (&mixed.text[r.clone()], *k))
+            .collect();
+        assert_eq!(
+            mixed_kinds,
+            vec![
+                ("~/.ssh/config", InlineSpanKind::Code),
+                ("旧提示", InlineSpanKind::Strike),
+                ("重点", InlineSpanKind::Italic),
+                ("GitHub", InlineSpanKind::Link),
+            ]
+        );
+
+        // Unclosed delimiters must fall back cleanly without panicking
+        let unclosed = parse_inline_markdown("未闭合 **加粗 与 `代码");
+        assert_valid_spans(&unclosed);
+        assert_eq!(unclosed.text, "未闭合 **加粗 与 `代码");
+        assert!(unclosed.spans.is_empty());
+
+        // Escape sequence
+        let escaped = parse_inline_markdown(r"字面 \*星号\* 和 \`反引号\`");
+        assert_valid_spans(&escaped);
+        assert_eq!(escaped.text, "字面 *星号* 和 `反引号`");
+        assert!(escaped.spans.is_empty());
+    }
+
+    #[test]
+    fn formats_rfc3339_release_date_cleanly() {
+        let formatted = format_release_date("2026-12-31T09:16:13+00:00");
+        assert_eq!(formatted.len(), 16, "got {formatted:?}");
+        assert!(formatted.contains('-') && formatted.contains(':'));
+        assert_eq!(format_release_date("2026-12-31"), "2026-12-31");
     }
 }
